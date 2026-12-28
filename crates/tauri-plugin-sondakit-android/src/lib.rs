@@ -56,6 +56,13 @@ pub struct AndroidEnvironmentSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AndroidIppDiscoveryResponse {
+    pub printers: Vec<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PermissionRequest {
     pub permission: String,
 }
@@ -113,6 +120,22 @@ impl<R: Runtime> SondakitAndroid<R> {
         #[cfg(not(target_os = "android"))]
         {
             Err("Android native bridge is only available on Android".to_string())
+        }
+    }
+
+    pub fn discover_ipp_printers(&self) -> Result<AndroidIppDiscoveryResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.0
+                .run_mobile_plugin("discoverIppPrinters", ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(AndroidIppDiscoveryResponse {
+                printers: vec![],
+                note: "Android NsdManager mDNS discovery applies only on Android devices.".into(),
+            })
         }
     }
 

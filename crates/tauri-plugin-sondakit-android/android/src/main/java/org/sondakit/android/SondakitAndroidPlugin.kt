@@ -9,6 +9,8 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -280,6 +282,56 @@ class SondakitAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             res.put("granted", false)
             res.put("requested", false)
             res.put("note", "Permission request unavailable on this API level: ${e.message}")
+        }
+        invoke.resolve(res)
+    }
+
+    @Command
+    fun discoverIppPrinters(invoke: Invoke) {
+        val ctx = activity.applicationContext
+        val nsd = ctx.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        val res = JSObject()
+        val printers = JSArray()
+        if (nsd == null) {
+            res.put("printers", printers)
+            res.put("note", "Android NsdManager is unavailable on this device.")
+            invoke.resolve(res)
+            return
+        }
+
+        val discovered = mutableListOf<String>()
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onServiceFound(service: NsdServiceInfo) {
+                val entry = "${service.serviceName} (${service.serviceType})"
+                synchronized(discovered) {
+                    if (!discovered.contains(entry)) {
+                        discovered.add(entry)
+                    }
+                }
+            }
+            override fun onServiceLost(service: NsdServiceInfo) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+        }
+
+        try {
+            nsd.discoverServices("_ipp._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+            Thread.sleep(1500)
+            try {
+                nsd.stopServiceDiscovery(listener)
+            } catch (_: Throwable) {}
+            synchronized(discovered) {
+                for (item in discovered) {
+                    printers.put(item)
+                }
+            }
+            res.put("printers", printers)
+            res.put("note", "Scanned local mDNS _ipp._tcp. for Mopria / IPP Everywhere printers.")
+        } catch (e: Throwable) {
+            res.put("printers", printers)
+            res.put("note", "mDNS discovery restricted or failed (check ACCESS_LOCAL_NETWORK on Android 17): ${e.message}")
         }
         invoke.resolve(res)
     }

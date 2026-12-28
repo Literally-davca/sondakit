@@ -201,11 +201,21 @@ export const en = {
   'probe.phase4.dns.title': 'Split-DNS / encrypted DNS mismatch',
   'probe.phase4.dns.cause': 'Local DNS resolver disagrees with system/browser encrypted DNS settings.',
   'probe.phase4.dns.remediation': 'Inspect DNS servers and Private DNS / DoH configuration.',
-  'probe.phase5.printer.title': 'Printer spooler or WSD port path stalled',
+  'probe.phase5.printer.title': 'Printer spooler, WSD port, or SNMP status mismatch',
   'probe.phase5.printer.cause':
-    'The printer queue is using an unstable WSD path or stalled spooler state instead of Standard TCP/IP / IPP.',
+    'The printer queue uses an unstable WSD port, has SNMP Status Enabled against a printer not replying on UDP/161, or experienced Print Spooler crashes.',
   'probe.phase5.printer.remediation':
-    'Switch the queue to Standard TCP/IP or IPP Everywhere with rollback protection.',
+    'Switch to Standard TCP/IP or IPP Everywhere and disable SNMP polling when unsupported.',
+  'probe.phase5.printnightmare.title': 'PrintNightmare / Point-and-Print RPC error',
+  'probe.phase5.printnightmare.cause':
+    'Legacy SMB printer sharing triggered RPC security error 0x0000011b, 0x00000709, or 0x00000bcb.',
+  'probe.phase5.printnightmare.remediation':
+    'Prefer driverless IPP Everywhere over weakening Windows PrintNightmare security protections.',
+  'probe.phase5.usbSuspend.title': 'USB Selective Suspend active with USB printer',
+  'probe.phase5.usbSuspend.cause':
+    'Windows USB Selective Suspend can power down idle USB printers and hang subsequent print jobs.',
+  'probe.phase5.usbSuspend.remediation':
+    'Disable USB Selective Suspend in Windows Power Options.',
   'probe.phase5.storage.title': 'Storage drive wear / pending sector increase detected',
   'probe.phase5.storage.cause':
     'Drive health counters increased between snapshots, which strongly correlates with impending hardware failure.',
@@ -237,6 +247,12 @@ export const en = {
   'repair.dns.flush.desc': 'Calls native Win32 DnsFlushResolverCache without admin rights (RR_NORISK).',
   'repair.time.sync.title': 'Synchronize system clock',
   'repair.time.sync.desc': 'Opens Date & Time settings to resync via NTP / DOMHIER.',
+  'repair.printer.tcpip.title': 'Fix WSD / SNMP offline printer queue',
+  'repair.printer.tcpip.desc': 'Guided steps to switch to Standard TCP/IP / IPP Everywhere or disable SNMP polling.',
+  'repair.printer.ippEverywhere.title': 'Use driverless IPP Everywhere (safe path)',
+  'repair.printer.ippEverywhere.desc': 'Resolves PrintNightmare errors without lowering Windows RPC security.',
+  'repair.printer.usbSuspend.title': 'Disable USB Selective Suspend',
+  'repair.printer.usbSuspend.desc': 'Prevents idle USB printers from dropping print jobs.',
   'repair.guided.demo.title': 'Apply reversible configuration fix',
   'repair.guided.demo.desc':
     'Applies a guided change with Before -> After preview, post-repair verification, and 1-click rollback.',

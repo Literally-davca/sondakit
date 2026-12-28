@@ -18,6 +18,8 @@ pub mod macos;
 pub mod windows;
 #[cfg(target_os = "windows")]
 pub mod windows_net;
+#[cfg(target_os = "windows")]
+pub mod windows_printer;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +124,11 @@ pub trait PlatformAdapter: Send + Sync {
     fn flush_dns_cache(&self) -> Result<String, PlatformError>;
 
     fn open_external_url(&self, url: &str) -> Result<String, PlatformError>;
+
+    fn collect_printer_diagnostics(
+        &self,
+        recent_events: &[SystemEventEntry],
+    ) -> Result<sondakit_probes::printer::WindowsPrinterAuditInput, PlatformError>;
 }
 
 pub fn create_platform_adapter() -> Box<dyn PlatformAdapter> {

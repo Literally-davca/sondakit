@@ -34,6 +34,10 @@ use sondakit_probes::filters::{
 };
 use sondakit_probes::ntp::{run_live_sntp_probe, ClockSkewResult, ClockSkewSeverity};
 use sondakit_probes::pmtud::{binary_search_path_mtu, PmtudResult};
+use sondakit_probes::printer::{
+    evaluate_printnightmare, evaluate_usb_printer_suspend, evaluate_windows_printer_path,
+    probe_printer_ip, send_raw_test_page, PrinterIpProbeResult, WindowsPrinterAuditInput,
+};
 use sondakit_safety::{
     execute_guarded_repair, execute_guarded_rollback, validate_repair_gate, AuditRecord,
     RepairExecutionOutcome, RollbackEntry,
@@ -43,8 +47,8 @@ use sondakit_storage::{
 };
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_sondakit_android::{
-    AndroidEnvironmentSnapshot, ForegroundServiceResponse, PermissionResponse,
-    SettingsPanelResponse, SondakitAndroidExt,
+    AndroidEnvironmentSnapshot, AndroidIppDiscoveryResponse, ForegroundServiceResponse,
+    PermissionResponse, SettingsPanelResponse, SondakitAndroidExt,
 };
 use uuid::Uuid;
 
@@ -124,6 +128,7 @@ struct LiveCascadeExecutor<'a> {
     android_snap: Option<&'a AndroidEnvironmentSnapshot>,
     adapters: Result<Vec<NetworkAdapterSummary>, String>,
     win_net: Option<WindowsNetworkSnapshot>,
+    win_printer: Option<WindowsPrinterAuditInput>,
     has_global_ipv6: bool,
     active_mtu: u16,
     system_dns_v4: Option<Ipv4Addr>,
@@ -184,11 +189,14 @@ impl<'a> LiveCascadeExecutor<'a> {
             }
         };
 
+        let win_printer = platform.collect_printer_diagnostics(&recent_events).ok();
+
         Self {
             platform,
             android_snap,
             adapters,
             win_net,
+            win_printer,
             has_global_ipv6,
             active_mtu,
             system_dns_v4,
@@ -1721,6 +1729,213 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                 )
             }
 
+            "phase5.printer.spooler_path" => {
+                if let Some(ref audit) = self.win_printer {
+                    let (status, detail) = evaluate_windows_printer_path(audit);
+                    let wsd_count = audit.queues.iter().filter(|q| q.is_wsd_port).count();
+                    let snmp_bad = audit
+                        .queues
+                        .iter()
+                        .filter(|q| {
+                            q.is_tcp_ip_port
+                                && q.snmp_status_enabled
+                                && q.snmp_port_reachable == Some(false)
+                        })
+                        .count();
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "printer_queue_count".into(),
+                                label: "Physical/network printer queues".into(),
+                                value: audit.queues.len().to_string(),
+                                numeric_metric: Some(audit.queues.len() as f64),
+                            },
+                            EvidenceItem {
+                                key: "printer_wsd_count".into(),
+                                label: "Queues using WSD port".into(),
+                                value: wsd_count.to_string(),
+                                numeric_metric: Some(wsd_count as f64),
+                            },
+                            EvidenceItem {
+                                key: "printer_snmp_offline_count".into(),
+                                label: "TCP/IP queues with unreachable SNMP polling".into(),
+                                value: snmp_bad.to_string(),
+                                numeric_metric: Some(snmp_bad as f64),
+                            },
+                            EvidenceItem {
+                                key: "spooler_status".into(),
+                                label: "Print Spooler / winprint.dll".into(),
+                                value: format!(
+                                    "spoolerEnabled={}, winprintDll={}, recentCrashes(7031/7034)={}",
+                                    audit.spooler_running,
+                                    audit.winprint_dll_present,
+                                    audit.spooler_crash_events_7031_7034
+                                ),
+                                numeric_metric: Some(audit.spooler_crash_events_7031_7034 as f64),
+                            },
+                            EvidenceItem {
+                                key: "printer_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        if status == DiagnosisStatus::Confirmed {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
+                        start,
+                    );
+                }
+                if self.android_snap.is_some() {
+                    return make_probe_result(
+                        entry,
+                        DiagnosisStatus::Rejected,
+                        FindingSeverity::Info,
+                        None,
+                        vec![EvidenceItem {
+                            key: "android_print_note".into(),
+                            label: "Android Mopria / IPP Everywhere".into(),
+                            value: "Use Tools -> Printer on IP or Android Print Settings (mDNS _ipp._tcp discovery supported)."
+                                .into(),
+                            numeric_metric: None,
+                        }],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Windows Print Spooler inspection not available on this platform.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.printer.printnightmare_ipp" => {
+                if let Some(ref audit) = self.win_printer {
+                    let (status, detail) = evaluate_printnightmare(audit);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "printnightmare_errors".into(),
+                                label: "Detected RPC errors".into(),
+                                value: if audit.printnightmare_rpc_errors_detected.is_empty() {
+                                    "None".into()
+                                } else {
+                                    audit.printnightmare_rpc_errors_detected.join(", ")
+                                },
+                                numeric_metric: Some(
+                                    audit.printnightmare_rpc_errors_detected.len() as f64,
+                                ),
+                            },
+                            EvidenceItem {
+                                key: "printnightmare_policies".into(),
+                                label: "Point-and-Print security posture".into(),
+                                value: format!(
+                                    "RpcAuthnLevelPrivacyEnabled={:?}, RestrictDriverInstallToAdmins={:?}",
+                                    audit.rpc_authn_level_privacy_enabled,
+                                    audit.restrict_driver_install_to_admins
+                                ),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "printnightmare_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        if status == DiagnosisStatus::Confirmed {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("PrintNightmare check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.printer.usb_suspend" => {
+                if let Some(ref audit) = self.win_printer {
+                    let (status, detail) = evaluate_usb_printer_suspend(audit);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "has_usb_printer".into(),
+                                label: "USB printer queue detected".into(),
+                                value: audit.has_usb_printer.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "usb_selective_suspend".into(),
+                                label: "USB Selective Suspend enabled".into(),
+                                value: audit.usb_selective_suspend_enabled.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "usb_suspend_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        if status == DiagnosisStatus::Confirmed {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("USB Selective Suspend check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
             _ => make_probe_result(
                 entry,
                 DiagnosisStatus::Passthrough,
@@ -2486,6 +2701,29 @@ fn request_android_permission(
 }
 
 #[tauri::command]
+fn probe_printer_by_ip(ip: String) -> Result<PrinterIpProbeResult, String> {
+    let parsed: IpAddr = ip
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid IP address: '{ip}'"))?;
+    Ok(probe_printer_ip(parsed, Duration::from_millis(800)))
+}
+
+#[tauri::command]
+fn send_printer_raw_test_page(ip: String) -> Result<String, String> {
+    let parsed: IpAddr = ip
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid IP address: '{ip}'"))?;
+    send_raw_test_page(parsed, Duration::from_millis(1500))
+}
+
+#[tauri::command]
+fn discover_android_ipp_printers(app: AppHandle) -> Result<AndroidIppDiscoveryResponse, String> {
+    app.sondakit_android().discover_ipp_printers()
+}
+
+#[tauri::command]
 fn toggle_android_foreground_service(
     app: AppHandle,
     active: bool,
@@ -2606,6 +2844,9 @@ pub fn run() {
             run_uac_spike_action,
             open_android_settings_panel,
             request_android_permission,
+            discover_android_ipp_printers,
+            probe_printer_by_ip,
+            send_printer_raw_test_page,
             toggle_android_foreground_service,
             get_storage_state,
             save_ui_preference,

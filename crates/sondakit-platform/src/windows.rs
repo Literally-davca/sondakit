@@ -260,6 +260,15 @@ impl PlatformAdapter for WindowsAdapter {
         }
         Ok(url.to_string())
     }
+
+    fn collect_printer_diagnostics(
+        &self,
+        recent_events: &[SystemEventEntry],
+    ) -> Result<sondakit_probes::printer::WindowsPrinterAuditInput, PlatformError> {
+        Ok(crate::windows_printer::collect_windows_printer_audit(
+            recent_events,
+        ))
+    }
 }
 
 /// Checks all 5 Windows Pending Reboot sources without admin rights, distinguishing

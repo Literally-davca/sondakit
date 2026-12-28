@@ -129,6 +129,16 @@ impl PlatformAdapter for AndroidAdapter {
             feature: "use_android_intent",
         })
     }
+
+    fn collect_printer_diagnostics(
+        &self,
+        _recent_events: &[SystemEventEntry],
+    ) -> Result<sondakit_probes::printer::WindowsPrinterAuditInput, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Android,
+            feature: "windows_print_spooler_use_android_nsd",
+        })
+    }
 }
 
 pub fn android_sandbox_limits() -> Vec<PlatformLimitNotice> {

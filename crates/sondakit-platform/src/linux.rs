@@ -107,4 +107,14 @@ impl PlatformAdapter for LinuxStubAdapter {
             feature: "open_external_url",
         })
     }
+
+    fn collect_printer_diagnostics(
+        &self,
+        _recent_events: &[SystemEventEntry],
+    ) -> Result<sondakit_probes::printer::WindowsPrinterAuditInput, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Linux,
+            feature: "printer_diagnostics",
+        })
+    }
 }

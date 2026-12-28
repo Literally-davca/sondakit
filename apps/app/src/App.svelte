@@ -566,7 +566,9 @@
               <div class="sk-pill-chip">
                 <Icon name={env.platform === 'android' ? 'smartphone' : 'computer'} size={16} />
                 <span class="sk-chip-k">{t('env.os')}:</span>
-                <span class="sk-chip-v">{env.osName} {env.osVersion}</span>
+                <span class="sk-chip-v">
+                  {env.osVersion.startsWith(env.osName) ? env.osVersion : `${env.osName} ${env.osVersion}`}
+                </span>
               </div>
               <div
                 class={[
@@ -610,27 +612,27 @@
                   </div>
                 {/each}
                 {#if env.platform === 'android'}
-                  <div class="sk-banner info">
+                  <div class="sk-banner info" style="flex-wrap: wrap;">
                     <Icon name="shield" size={18} />
-                    <div class="sk-row-main">
+                    <div class="sk-row-main" style="min-width: 220px;">
                       <strong>{t('limits.android.permissions.title')}</strong>
                       <p class="sk-banner-sub">{t('limits.android.permissions.detail')}</p>
-                    </div>
-                    <div class="sk-hero-controls">
-                      <button
-                        type="button"
-                        class="sk-pill-btn subtle"
-                        onclick={() => void handleAndroidPermission('nearby_wifi')}
-                      >
-                        <span>{t('limits.android.grantNearbyWifi')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        class="sk-pill-btn subtle"
-                        onclick={() => void handleAndroidPermission('local_network')}
-                      >
-                        <span>{t('limits.android.grantLocalNet')}</span>
-                      </button>
+                      <div class="sk-hero-controls" style="margin-top: 8px;">
+                        <button
+                          type="button"
+                          class="sk-pill-btn subtle"
+                          onclick={() => void handleAndroidPermission('nearby_wifi')}
+                        >
+                          <span>{t('limits.android.grantNearbyWifi')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="sk-pill-btn subtle"
+                          onclick={() => void handleAndroidPermission('local_network')}
+                        >
+                          <span>{t('limits.android.grantLocalNet')}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 {/if}
