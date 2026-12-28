@@ -56,7 +56,7 @@ use sondakit_safety::{
     RepairExecutionOutcome, RollbackEntry,
 };
 use sondakit_storage::{
-    resolve_storage_paths, LocalStore, StoragePaths, StoredRunSummary, StoredSnapshotSummary,
+    LocalStore, StoragePaths, StoredRunSummary, StoredSnapshotSummary,
     ToolRunRecord,
 };
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -3788,13 +3788,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_sondakit_android::init())
         .setup(|app| {
-            let exe_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-
-            let is_portable = exe_dir
+            let exe_path = std::env::current_exe().ok();
+            let is_portable = exe_path
                 .as_deref()
-                .map(|d| d.join(sondakit_storage::PORTABLE_MARKER_FILE).exists())
+                .map(sondakit_storage::is_portable_exe)
                 .unwrap_or(false);
             let fallback_dir = if is_portable {
                 PathBuf::from("./data")
@@ -3803,7 +3800,7 @@ pub fn run() {
                     .app_local_data_dir()
                     .unwrap_or_else(|_| PathBuf::from("./data"))
             };
-            let paths = resolve_storage_paths(exe_dir.as_deref(), &fallback_dir);
+            let paths = sondakit_storage::resolve_storage_paths_for_exe(exe_path.as_deref(), &fallback_dir);
 
             let store = LocalStore::open(&paths.db_path).or_else(|_| LocalStore::open_in_memory())?;
             let platform = create_platform_adapter();

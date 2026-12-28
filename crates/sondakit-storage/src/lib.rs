@@ -65,18 +65,38 @@ pub struct StoragePaths {
     pub webview_cache_dir: Option<PathBuf>,
 }
 
-/// Resolves storage paths honoring USB zero-trace portable mode when `sondakit.portable`
-/// sits alongside the executable.
-pub fn resolve_storage_paths(exe_dir: Option<&Path>, fallback_app_data_dir: &Path) -> StoragePaths {
-    if let Some(dir) = exe_dir {
+/// True when the executable should run in USB zero-trace portable mode:
+/// either a `sondakit.portable` marker sits next to it, or the executable
+/// file name itself contains "portable" (the single-file portable download,
+/// e.g. `Sondakit-0.2.0-windows-x64-portable.exe`).
+pub fn is_portable_exe(exe_path: &Path) -> bool {
+    if let Some(dir) = exe_path.parent() {
         if dir.join(PORTABLE_MARKER_FILE).exists() {
-            let data_dir = dir.join("data");
-            return StoragePaths {
-                mode: StorageMode::Portable,
-                db_path: data_dir.join("sondakit.db"),
-                webview_cache_dir: Some(data_dir.join("webview2")),
-                data_dir,
-            };
+            return true;
+        }
+    }
+    exe_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_lowercase().contains("portable"))
+        .unwrap_or(false)
+}
+
+/// Resolves storage paths honoring USB zero-trace portable mode.
+pub fn resolve_storage_paths_for_exe(
+    exe_path: Option<&Path>,
+    fallback_app_data_dir: &Path,
+) -> StoragePaths {
+    if let Some(exe) = exe_path {
+        if is_portable_exe(exe) {
+            if let Some(dir) = exe.parent() {
+                let data_dir = dir.join("data");
+                return StoragePaths {
+                    mode: StorageMode::Portable,
+                    db_path: data_dir.join("sondakit.db"),
+                    webview_cache_dir: Some(data_dir.join("webview2")),
+                    data_dir,
+                };
+            }
         }
     }
 
@@ -87,6 +107,12 @@ pub fn resolve_storage_paths(exe_dir: Option<&Path>, fallback_app_data_dir: &Pat
         webview_cache_dir: None,
         data_dir,
     }
+}
+
+/// Directory-based variant kept for callers that only know the exe directory.
+pub fn resolve_storage_paths(exe_dir: Option<&Path>, fallback_app_data_dir: &Path) -> StoragePaths {
+    let exe = exe_dir.map(|dir| dir.join("sondakit-app"));
+    resolve_storage_paths_for_exe(exe.as_deref(), fallback_app_data_dir)
 }
 
 pub struct LocalStore {
@@ -581,6 +607,27 @@ mod tests {
         assert_eq!(paths.mode, StorageMode::Portable);
         assert_eq!(paths.data_dir, usb_dir.path().join("data"));
         assert!(paths.webview_cache_dir.is_some());
+    }
+
+    #[test]
+    fn portable_in_exe_file_name_switches_to_portable_mode() {
+        let dir = tempdir().unwrap();
+        let exe = dir
+            .path()
+            .join("Sondakit-0.2.0-windows-x64-portable.exe");
+        assert!(is_portable_exe(&exe));
+        let paths = resolve_storage_paths_for_exe(Some(&exe), Path::new("/fallback"));
+        assert_eq!(paths.mode, StorageMode::Portable);
+        assert_eq!(paths.data_dir, dir.path().join("data"));
+    }
+
+    #[test]
+    fn plain_exe_name_without_marker_is_installed_mode() {
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("Sondakit.exe");
+        assert!(!is_portable_exe(&exe));
+        let paths = resolve_storage_paths_for_exe(Some(&exe), Path::new("/fallback"));
+        assert_eq!(paths.mode, StorageMode::Installed);
     }
 
     #[test]
