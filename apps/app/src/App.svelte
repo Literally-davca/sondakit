@@ -232,8 +232,16 @@
         if (qTab === 'home' || qTab === 'cascade' || qTab === 'tools' || qTab === 'log') {
           activeTab = qTab;
         }
+        const qMode = params.get('mode');
+        if (qMode === 'advanced' || qMode === 'simple') {
+          viewMode = qMode;
+          if (qMode === 'advanced') {
+            showAllProbes = true;
+          }
+        }
         const qDemo = params.get('demo');
         if (
+          qDemo === 'full_cascade' ||
           qDemo === 'demo_short_circuit' ||
           qDemo === 'demo_worsening_trend' ||
           qDemo === 'demo_healthy'

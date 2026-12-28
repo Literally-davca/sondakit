@@ -69,4 +69,42 @@ impl PlatformAdapter for LinuxStubAdapter {
             feature: "os_settings_navigation",
         })
     }
+
+    fn collect_network_diagnostics(
+        &self,
+        _management_mode: sondakit_core::ManagementMode,
+        _recent_events: &[SystemEventEntry],
+        _adapters: &[NetworkAdapterSummary],
+    ) -> Result<crate::WindowsNetworkSnapshot, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Linux,
+            feature: "network_diagnostics",
+        })
+    }
+
+    fn send_icmp_df_probe(
+        &self,
+        _target: std::net::Ipv4Addr,
+        _payload_bytes: u16,
+        _timeout: std::time::Duration,
+    ) -> Result<bool, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Linux,
+            feature: "icmp_df_probe",
+        })
+    }
+
+    fn flush_dns_cache(&self) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Linux,
+            feature: "dns_flush",
+        })
+    }
+
+    fn open_external_url(&self, _url: &str) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Linux,
+            feature: "open_external_url",
+        })
+    }
 }

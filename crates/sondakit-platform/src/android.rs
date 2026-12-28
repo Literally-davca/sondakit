@@ -91,6 +91,44 @@ impl PlatformAdapter for AndroidAdapter {
             feature: "use_kotlin_settings_panel_bridge",
         })
     }
+
+    fn collect_network_diagnostics(
+        &self,
+        _management_mode: ManagementMode,
+        _recent_events: &[SystemEventEntry],
+        _adapters: &[NetworkAdapterSummary],
+    ) -> Result<crate::WindowsNetworkSnapshot, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Android,
+            feature: "windows_network_snapshot",
+        })
+    }
+
+    fn send_icmp_df_probe(
+        &self,
+        _target: std::net::Ipv4Addr,
+        _payload_bytes: u16,
+        _timeout: std::time::Duration,
+    ) -> Result<bool, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Android,
+            feature: "android_raw_icmp_df_sandboxed",
+        })
+    }
+
+    fn flush_dns_cache(&self) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Android,
+            feature: "android_dns_flush_requires_settings_panel",
+        })
+    }
+
+    fn open_external_url(&self, _url: &str) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Android,
+            feature: "use_android_intent",
+        })
+    }
 }
 
 pub fn android_sandbox_limits() -> Vec<PlatformLimitNotice> {

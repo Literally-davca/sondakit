@@ -1,6 +1,7 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -9,10 +10,26 @@ use sondakit_core::catalog::default_catalog;
 use sondakit_core::diff::RunDiff;
 use sondakit_core::{
     CascadeRun, CatalogEntry, DiagnosisStatus, EnvironmentContext, EvidenceItem, FindingSeverity,
-    ManagementMode, NetworkAdapterSummary, PowerSource, ProblemDomain, ProbeResult, RepairRisk,
-    RunMode, SystemEventEntry,
+    ManagementMode, NetworkAdapterSummary, PowerSource, ProblemDomain, ProbeResult,
+    RepairDescriptor, RepairRisk, RunMode, SystemEventEntry,
 };
-use sondakit_platform::{create_platform_adapter, PlatformAdapter, UacSpikeOutcome, UacSpikeStatus};
+use sondakit_platform::{
+    create_platform_adapter, PlatformAdapter, UacSpikeOutcome, UacSpikeStatus,
+    WindowsNetworkSnapshot,
+};
+use sondakit_probes::captive::{run_live_ncsi_probe, CaptivePortalResult};
+use sondakit_probes::dns::{
+    evaluate_dns_comparison, query_dns_udp, DnsComparisonResult, DNS_TYPE_A, DNS_TYPE_HTTPS,
+};
+use sondakit_probes::dual_stack::{
+    evaluate_ipv6_masking, is_global_ipv6, run_dual_stack_tcp_probe, DualStackResult,
+};
+use sondakit_probes::filters::{
+    evaluate_eee_duplex, evaluate_proxy_desync, evaluate_tcp_sockets, evaluate_vpn_kill_switch,
+    evaluate_wifi_sticky,
+};
+use sondakit_probes::ntp::{run_live_sntp_probe, ClockSkewResult, ClockSkewSeverity};
+use sondakit_probes::pmtud::{binary_search_path_mtu, PmtudResult};
 use sondakit_safety::{
     execute_guarded_repair, execute_guarded_rollback, validate_repair_gate, AuditRecord,
     RepairExecutionOutcome, RollbackEntry,
@@ -31,6 +48,7 @@ struct AppState {
     store: Mutex<LocalStore>,
     paths: StoragePaths,
     platform: Box<dyn PlatformAdapter>,
+    last_captive_portal_url: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,27 +115,191 @@ fn collect_live_environment(
     Ok((env, android_snap))
 }
 
-struct LivePhase2Executor<'a> {
+struct LiveCascadeExecutor<'a> {
     platform: &'a dyn PlatformAdapter,
     android_snap: Option<&'a AndroidEnvironmentSnapshot>,
+    adapters: Result<Vec<NetworkAdapterSummary>, String>,
+    win_net: Option<WindowsNetworkSnapshot>,
+    has_global_ipv6: bool,
+    active_mtu: u16,
+    system_dns_v4: Option<Ipv4Addr>,
+    dual_stack_cell: OnceLock<DualStackResult>,
+    ncsi_cell: OnceLock<CaptivePortalResult>,
+    pmtud_cell: OnceLock<PmtudResult>,
+    dns_cell: OnceLock<DnsComparisonResult>,
+    ntp_cell: OnceLock<ClockSkewResult>,
 }
 
-impl<'a> ProbeExecutor for LivePhase2Executor<'a> {
+impl<'a> LiveCascadeExecutor<'a> {
+    fn new(
+        platform: &'a dyn PlatformAdapter,
+        env: &EnvironmentContext,
+        android_snap: Option<&'a AndroidEnvironmentSnapshot>,
+    ) -> Self {
+        let adapters = platform
+            .read_network_interfaces()
+            .map_err(|e| e.to_string());
+        let recent_events = platform.read_recent_system_events(50).unwrap_or_default();
+
+        let (win_net, has_global_ipv6, active_mtu, system_dns_v4) = match &adapters {
+            Ok(list) => {
+                let active: Vec<&NetworkAdapterSummary> = list
+                    .iter()
+                    .filter(|a| a.interface_type != "Loopback" && a.oper_status == "Up")
+                    .collect();
+                let global_v6 = active
+                    .iter()
+                    .flat_map(|a| a.ipv6_addresses.iter())
+                    .any(|ip| is_global_ipv6(ip));
+                let mtu = active
+                    .iter()
+                    .filter_map(|a| a.mtu)
+                    .find(|&m| (576..=9000).contains(&m))
+                    .map(|m| m.min(u16::MAX as u32) as u16)
+                    .unwrap_or(1500);
+                let dns_v4 = active
+                    .iter()
+                    .flat_map(|a| a.dns_servers.iter())
+                    .find_map(|s| s.parse::<Ipv4Addr>().ok());
+                let snap = platform
+                    .collect_network_diagnostics(env.management_mode, &recent_events, list)
+                    .ok();
+                (snap, global_v6, mtu, dns_v4)
+            }
+            Err(_) => {
+                let global_v6 = android_snap
+                    .map(|s| s.link_addresses.iter().any(|ip| is_global_ipv6(ip)))
+                    .unwrap_or(false);
+                let mtu = android_snap
+                    .and_then(|s| s.mtu)
+                    .map(|m| m.min(u16::MAX as u32) as u16)
+                    .unwrap_or(1500);
+                let dns_v4 = android_snap
+                    .and_then(|s| s.dns_servers.iter().find_map(|d| d.parse::<Ipv4Addr>().ok()));
+                (None, global_v6, mtu, dns_v4)
+            }
+        };
+
+        Self {
+            platform,
+            android_snap,
+            adapters,
+            win_net,
+            has_global_ipv6,
+            active_mtu,
+            system_dns_v4,
+            dual_stack_cell: OnceLock::new(),
+            ncsi_cell: OnceLock::new(),
+            pmtud_cell: OnceLock::new(),
+            dns_cell: OnceLock::new(),
+            ntp_cell: OnceLock::new(),
+        }
+    }
+
+    fn dual_stack(&self) -> &DualStackResult {
+        self.dual_stack_cell
+            .get_or_init(|| run_dual_stack_tcp_probe(self.has_global_ipv6, Duration::from_millis(1200)))
+    }
+
+    fn ncsi(&self) -> &CaptivePortalResult {
+        let raw_tcp_ok = self.dual_stack().ipv4_ok;
+        self.ncsi_cell
+            .get_or_init(|| run_live_ncsi_probe(Duration::from_millis(1500), raw_tcp_ok))
+    }
+
+    fn pmtud(&self) -> &PmtudResult {
+        self.pmtud_cell.get_or_init(|| {
+            let target = Ipv4Addr::new(1, 1, 1, 1);
+            binary_search_path_mtu(self.active_mtu, |payload| {
+                self.platform
+                    .send_icmp_df_probe(target, payload, Duration::from_millis(600))
+                    .unwrap_or(false)
+            })
+        })
+    }
+
+    fn dns_comparison(&self) -> &DnsComparisonResult {
+        self.dns_cell.get_or_init(|| {
+            let domain = "cloudflare.com";
+            let timeout = Duration::from_millis(1200);
+            let public_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+            let pub_a = query_dns_udp(public_addr, domain, DNS_TYPE_A, timeout);
+            let pub_https = query_dns_udp(public_addr, domain, DNS_TYPE_HTTPS, timeout);
+
+            let (sys_label, sys_a, canary_nxdomain) = if let Some(sys_ip) = self.system_dns_v4 {
+                let sys_addr = SocketAddr::new(IpAddr::V4(sys_ip), 53);
+                let a = query_dns_udp(sys_addr, domain, DNS_TYPE_A, timeout);
+                let canary = query_dns_udp(sys_addr, "use-application-dns.net", DNS_TYPE_A, timeout)
+                    .map(|r| r.rcode == 3)
+                    .unwrap_or(false);
+                (sys_ip.to_string(), a, canary)
+            } else {
+                ("none".to_string(), None, false)
+            };
+
+            let pub_merged = pub_a.map(|mut r| {
+                if let Some(h) = pub_https {
+                    r.has_https_record = r.has_https_record || h.has_https_record;
+                }
+                r
+            });
+
+            evaluate_dns_comparison(
+                domain,
+                &sys_label,
+                sys_a.as_ref(),
+                pub_merged.as_ref(),
+                canary_nxdomain,
+            )
+        })
+    }
+
+    fn ntp(&self) -> &ClockSkewResult {
+        self.ntp_cell
+            .get_or_init(|| run_live_sntp_probe("time.cloudflare.com", Duration::from_millis(1200)))
+    }
+
+    fn detected_portal_url(&self) -> Option<String> {
+        self.ncsi_cell.get().and_then(|n| n.portal_url.clone())
+    }
+}
+
+fn make_probe_result(
+    entry: &CatalogEntry,
+    status: DiagnosisStatus,
+    severity: FindingSeverity,
+    indeterminate_reason: Option<String>,
+    evidence: Vec<EvidenceItem>,
+    repair: Option<RepairDescriptor>,
+    start: Instant,
+) -> ProbeResult {
+    ProbeResult {
+        probe_id: entry.id.clone(),
+        phase: entry.phase,
+        domain: entry.domain,
+        frequency: entry.frequency,
+        status,
+        severity,
+        title_key: entry.title_key.clone(),
+        cause_key: entry.cause_key.clone(),
+        remediation_key: entry.remediation_key.clone(),
+        indeterminate_reason,
+        evidence,
+        repair,
+        duration_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
     fn execute(&self, entry: &CatalogEntry, env: &EnvironmentContext) -> ProbeResult {
         let start = Instant::now();
         match entry.id.as_str() {
-            "phase0.env.context" => ProbeResult {
-                probe_id: entry.id.clone(),
-                phase: entry.phase,
-                domain: entry.domain,
-                frequency: entry.frequency,
-                status: DiagnosisStatus::Rejected,
-                severity: FindingSeverity::Info,
-                title_key: entry.title_key.clone(),
-                cause_key: entry.cause_key.clone(),
-                remediation_key: entry.remediation_key.clone(),
-                indeterminate_reason: None,
-                evidence: vec![
+            "phase0.env.context" => make_probe_result(
+                entry,
+                DiagnosisStatus::Rejected,
+                FindingSeverity::Info,
+                None,
+                vec![
                     EvidenceItem {
                         key: "os".into(),
                         label: "OS".into(),
@@ -137,9 +319,10 @@ impl<'a> ProbeExecutor for LivePhase2Executor<'a> {
                         numeric_metric: None,
                     },
                 ],
-                repair: None,
-                duration_ms: start.elapsed().as_millis() as u64,
-            },
+                None,
+                start,
+            ),
+
             "phase0.win.pending_reboot" => match self.platform.read_pending_reboot() {
                 Ok(details) if details.supported => {
                     let triggered = details.sources_triggered.len();
@@ -148,22 +331,16 @@ impl<'a> ProbeExecutor for LivePhase2Executor<'a> {
                     } else {
                         DiagnosisStatus::Rejected
                     };
-                    ProbeResult {
-                        probe_id: entry.id.clone(),
-                        phase: entry.phase,
-                        domain: entry.domain,
-                        frequency: entry.frequency,
+                    make_probe_result(
+                        entry,
                         status,
-                        severity: if details.pending {
+                        if details.pending {
                             FindingSeverity::Warning
                         } else {
                             FindingSeverity::Info
                         },
-                        title_key: entry.title_key.clone(),
-                        cause_key: entry.cause_key.clone(),
-                        remediation_key: entry.remediation_key.clone(),
-                        indeterminate_reason: None,
-                        evidence: vec![
+                        None,
+                        vec![
                             EvidenceItem {
                                 key: "pending_reboot_sources_triggered".into(),
                                 label: "Triggered reboot sources".into(),
@@ -181,45 +358,34 @@ impl<'a> ProbeExecutor for LivePhase2Executor<'a> {
                                 numeric_metric: None,
                             },
                         ],
-                        repair: if details.pending {
+                        if details.pending {
                             entry.repair.clone()
                         } else {
                             None
                         },
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    }
+                        start,
+                    )
                 }
-                Ok(_) => ProbeResult {
-                    probe_id: entry.id.clone(),
-                    phase: entry.phase,
-                    domain: entry.domain,
-                    frequency: entry.frequency,
-                    status: DiagnosisStatus::Passthrough,
-                    severity: FindingSeverity::Info,
-                    title_key: entry.title_key.clone(),
-                    cause_key: entry.cause_key.clone(),
-                    remediation_key: entry.remediation_key.clone(),
-                    indeterminate_reason: Some("Not applicable on this platform.".into()),
-                    evidence: vec![],
-                    repair: None,
-                    duration_ms: start.elapsed().as_millis() as u64,
-                },
-                Err(err) => ProbeResult {
-                    probe_id: entry.id.clone(),
-                    phase: entry.phase,
-                    domain: entry.domain,
-                    frequency: entry.frequency,
-                    status: DiagnosisStatus::Indeterminate,
-                    severity: FindingSeverity::Warning,
-                    title_key: entry.title_key.clone(),
-                    cause_key: entry.cause_key.clone(),
-                    remediation_key: entry.remediation_key.clone(),
-                    indeterminate_reason: Some(err.to_string()),
-                    evidence: vec![],
-                    repair: None,
-                    duration_ms: start.elapsed().as_millis() as u64,
-                },
+                Ok(_) => make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Not applicable on this platform.".into()),
+                    vec![],
+                    None,
+                    start,
+                ),
+                Err(err) => make_probe_result(
+                    entry,
+                    DiagnosisStatus::Indeterminate,
+                    FindingSeverity::Warning,
+                    Some(err.to_string()),
+                    vec![],
+                    None,
+                    start,
+                ),
             },
+
             "phase0.android.sandbox" => {
                 let mut evidence = vec![EvidenceItem {
                     key: "limits_count".into(),
@@ -238,94 +404,77 @@ impl<'a> ProbeExecutor for LivePhase2Executor<'a> {
                         numeric_metric: None,
                     });
                 }
-                ProbeResult {
-                    probe_id: entry.id.clone(),
-                    phase: entry.phase,
-                    domain: entry.domain,
-                    frequency: entry.frequency,
-                    status: DiagnosisStatus::Rejected,
-                    severity: FindingSeverity::Info,
-                    title_key: entry.title_key.clone(),
-                    cause_key: entry.cause_key.clone(),
-                    remediation_key: entry.remediation_key.clone(),
-                    indeterminate_reason: None,
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Rejected,
+                    FindingSeverity::Info,
+                    None,
                     evidence,
-                    repair: None,
-                    duration_ms: start.elapsed().as_millis() as u64,
-                }
+                    None,
+                    start,
+                )
             }
+
             "phase1.link.interface_state" => {
                 if let Some(snap) = self.android_snap {
                     let link_down = snap.active_transport == "None";
-                    return ProbeResult {
-                        probe_id: entry.id.clone(),
-                        phase: entry.phase,
-                        domain: entry.domain,
-                        frequency: entry.frequency,
-                        status: if link_down {
+                    return make_probe_result(
+                        entry,
+                        if link_down {
                             DiagnosisStatus::Confirmed
                         } else {
                             DiagnosisStatus::Rejected
                         },
-                        severity: if link_down {
+                        if link_down {
                             FindingSeverity::Critical
                         } else {
                             FindingSeverity::Info
                         },
-                        title_key: entry.title_key.clone(),
-                        cause_key: entry.cause_key.clone(),
-                        remediation_key: entry.remediation_key.clone(),
-                        indeterminate_reason: None,
-                        evidence: vec![EvidenceItem {
+                        None,
+                        vec![EvidenceItem {
                             key: "active_transport".into(),
                             label: "Active transport".into(),
                             value: snap.active_transport.clone(),
                             numeric_metric: None,
                         }],
-                        repair: if link_down {
-                            entry.repair.clone()
-                        } else {
-                            None
-                        },
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    };
+                        if link_down { entry.repair.clone() } else { None },
+                        start,
+                    );
                 }
 
-                match self.platform.read_network_interfaces() {
+                match &self.adapters {
                     Ok(adapters) => {
                         let active_non_loopback: Vec<&NetworkAdapterSummary> = adapters
                             .iter()
                             .filter(|a| a.interface_type != "Loopback" && a.oper_status == "Up")
                             .collect();
                         let link_down = active_non_loopback.is_empty();
-                        ProbeResult {
-                            probe_id: entry.id.clone(),
-                            phase: entry.phase,
-                            domain: entry.domain,
-                            frequency: entry.frequency,
-                            status: if link_down {
+                        make_probe_result(
+                            entry,
+                            if link_down {
                                 DiagnosisStatus::Confirmed
                             } else {
                                 DiagnosisStatus::Rejected
                             },
-                            severity: if link_down {
+                            if link_down {
                                 FindingSeverity::Critical
                             } else {
                                 FindingSeverity::Info
                             },
-                            title_key: entry.title_key.clone(),
-                            cause_key: entry.cause_key.clone(),
-                            remediation_key: entry.remediation_key.clone(),
-                            indeterminate_reason: None,
-                            evidence: vec![
+                            None,
+                            vec![
                                 EvidenceItem {
                                     key: "active_adapters".into(),
                                     label: "Active non-loopback interfaces".into(),
-                                    value: active_non_loopback
-                                        .iter()
-                                        .map(|a| format!("{} ({})", a.name, a.interface_type))
-                                        .collect::<Vec<_>>()
-                                        .join(", "),
+                                    value: if active_non_loopback.is_empty() {
+                                        "None".into()
+                                    } else {
+                                        active_non_loopback
+                                            .iter()
+                                            .map(|a| format!("{} ({})", a.name, a.interface_type))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    },
                                     numeric_metric: Some(active_non_loopback.len() as f64),
                                 },
                                 EvidenceItem {
@@ -335,48 +484,934 @@ impl<'a> ProbeExecutor for LivePhase2Executor<'a> {
                                     numeric_metric: None,
                                 },
                             ],
-                            repair: if link_down {
+                            if link_down { entry.repair.clone() } else { None },
+                            start,
+                        )
+                    }
+                    Err(err) => make_probe_result(
+                        entry,
+                        DiagnosisStatus::Indeterminate,
+                        FindingSeverity::Warning,
+                        Some(err.clone()),
+                        vec![],
+                        None,
+                        start,
+                    ),
+                }
+            }
+
+            "phase1.wifi.sticky_interference" => {
+                if let Some(ref snap) = self.win_net {
+                    if let Some(ref wifi) = snap.wifi {
+                        let (status, detail) = evaluate_wifi_sticky(wifi);
+                        let mut evidence = vec![
+                            EvidenceItem {
+                                key: "wifi_ssid".into(),
+                                label: "Connected SSID".into(),
+                                value: wifi.connected_ssid.clone(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "wifi_rssi_dbm".into(),
+                                label: "Current signal (RSSI)".into(),
+                                value: format!("{} dBm ({}%)", wifi.current_rssi_dbm, wifi.signal_quality_pct),
+                                numeric_metric: Some((-wifi.current_rssi_dbm) as f64),
+                            },
+                            EvidenceItem {
+                                key: "wifi_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ];
+                        if let Some(n) = wifi.strongest_same_ssid_neighbor_dbm {
+                            evidence.push(EvidenceItem {
+                                key: "wifi_strongest_neighbor_dbm".into(),
+                                label: "Strongest same-SSID neighbor".into(),
+                                value: format!("{n} dBm"),
+                                numeric_metric: None,
+                            });
+                        }
+                        if let Some(tx) = wifi.tx_rate_mbps {
+                            evidence.push(EvidenceItem {
+                                key: "wifi_tx_rate_mbps".into(),
+                                label: "Current link Tx rate".into(),
+                                value: format!("{tx} Mbps"),
+                                numeric_metric: None,
+                            });
+                        }
+                        return make_probe_result(
+                            entry,
+                            status,
+                            if status == DiagnosisStatus::Confirmed {
+                                FindingSeverity::Warning
+                            } else {
+                                FindingSeverity::Info
+                            },
+                            None,
+                            evidence,
+                            if status == DiagnosisStatus::Confirmed {
                                 entry.repair.clone()
                             } else {
                                 None
                             },
-                            duration_ms: start.elapsed().as_millis() as u64,
-                        }
+                            start,
+                        );
                     }
-                    Err(err) => ProbeResult {
-                        probe_id: entry.id.clone(),
-                        phase: entry.phase,
-                        domain: entry.domain,
-                        frequency: entry.frequency,
-                        status: DiagnosisStatus::Indeterminate,
-                        severity: FindingSeverity::Warning,
-                        title_key: entry.title_key.clone(),
-                        cause_key: entry.cause_key.clone(),
-                        remediation_key: entry.remediation_key.clone(),
-                        indeterminate_reason: Some(err.to_string()),
-                        evidence: vec![],
-                        repair: None,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    },
+                    return make_probe_result(
+                        entry,
+                        DiagnosisStatus::Passthrough,
+                        FindingSeverity::Info,
+                        Some("No active Wi-Fi association detected (wired or disconnected).".into()),
+                        vec![],
+                        None,
+                        start,
+                    );
                 }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Wi-Fi WLAN API inspection lands on Android in Phase 4.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
             }
-            _ => ProbeResult {
-                probe_id: entry.id.clone(),
-                phase: entry.phase,
-                domain: entry.domain,
-                frequency: entry.frequency,
-                status: DiagnosisStatus::Passthrough,
-                severity: FindingSeverity::Info,
-                title_key: entry.title_key.clone(),
-                cause_key: entry.cause_key.clone(),
-                remediation_key: entry.remediation_key.clone(),
-                indeterminate_reason: Some(
-                    "Registered in Phase 2 catalog; OS probe lands in Phases 3–6.".into(),
-                ),
-                evidence: vec![],
-                repair: None,
-                duration_ms: start.elapsed().as_millis() as u64,
-            },
+
+            "phase1.eth.eee_duplex" => {
+                if let Some(ref snap) = self.win_net {
+                    if let Some(ref eth) = snap.ethernet {
+                        let (status, detail) = evaluate_eee_duplex(eth);
+                        return make_probe_result(
+                            entry,
+                            status,
+                            if status == DiagnosisStatus::Confirmed {
+                                FindingSeverity::Warning
+                            } else {
+                                FindingSeverity::Info
+                            },
+                            None,
+                            vec![
+                                EvidenceItem {
+                                    key: "eth_adapter".into(),
+                                    label: "Ethernet adapter".into(),
+                                    value: eth.adapter_name.clone(),
+                                    numeric_metric: None,
+                                },
+                                EvidenceItem {
+                                    key: "eth_eee_enabled".into(),
+                                    label: "EEE enabled".into(),
+                                    value: eth.eee_enabled.to_string(),
+                                    numeric_metric: None,
+                                },
+                                EvidenceItem {
+                                    key: "eth_half_duplex".into(),
+                                    label: "Half-Duplex detected".into(),
+                                    value: eth.half_duplex_detected.to_string(),
+                                    numeric_metric: None,
+                                },
+                                EvidenceItem {
+                                    key: "eth_recent_flaps".into(),
+                                    label: "Recent link-disconnect events (27/32)".into(),
+                                    value: eth.recent_link_flap_events.to_string(),
+                                    numeric_metric: Some(eth.recent_link_flap_events as f64),
+                                },
+                                EvidenceItem {
+                                    key: "eth_verdict".into(),
+                                    label: "Evaluation".into(),
+                                    value: detail,
+                                    numeric_metric: None,
+                                },
+                            ],
+                            if status == DiagnosisStatus::Confirmed {
+                                entry.repair.clone()
+                            } else {
+                                None
+                            },
+                            start,
+                        );
+                    }
+                    return make_probe_result(
+                        entry,
+                        DiagnosisStatus::Passthrough,
+                        FindingSeverity::Info,
+                        Some("No active wired Ethernet adapter detected.".into()),
+                        vec![],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Windows Ethernet NIC inspection not available on this platform.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase1.ipv4.arp_conflict" => {
+                if let Some(ref snap) = self.win_net {
+                    let arp = &snap.arp_conflict;
+                    let status = if arp.conflict_detected {
+                        DiagnosisStatus::Confirmed
+                    } else {
+                        DiagnosisStatus::Rejected
+                    };
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if arp.conflict_detected {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "event_4199_count".into(),
+                                label: "Tcpip Event 4199 occurrences".into(),
+                                value: arp.event_4199_count.to_string(),
+                                numeric_metric: Some(arp.event_4199_count as f64),
+                            },
+                            EvidenceItem {
+                                key: "arp_table_entries".into(),
+                                label: "IPv4 ARP neighbor entries".into(),
+                                value: arp.arp_table_entries.to_string(),
+                                numeric_metric: Some(arp.arp_table_entries as f64),
+                            },
+                            EvidenceItem {
+                                key: "arp_detail".into(),
+                                label: "Evaluation".into(),
+                                value: arp.detail.clone(),
+                                numeric_metric: None,
+                            },
+                        ],
+                        if arp.conflict_detected {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("ARP table inspection is Windows-only (restricted on Android 10+).".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase2.vpn.kill_switch" => {
+                if let Some(ref snap) = self.win_net {
+                    let mut vpn_in = snap.vpn_routes.clone();
+                    vpn_in.external_tcp_443_ok = self.dual_stack().ipv4_ok;
+                    let (status, detail) = evaluate_vpn_kill_switch(&vpn_in);
+                    let live_repair = if status == DiagnosisStatus::Confirmed {
+                        Some(RepairDescriptor {
+                            action_id: "repair.demo.navigated_network".into(),
+                            risk: RepairRisk::NoRollback,
+                            title_key: "repair.link.nav.title".into(),
+                            description_key: "repair.link.nav.desc".into(),
+                            affects_managed_policy: false,
+                            requires_uac: false,
+                            before_preview: detail.clone(),
+                            after_preview: "Reconnect and cleanly disconnect VPN client or open Network settings".into(),
+                            android_panel: Some("internet".into()),
+                            navigation_steps: vec![
+                                "Open your VPN client and cleanly connect then disconnect (or disable its Kill Switch toggle).".into(),
+                                "If the VPN app is uninstalled, remove its residual virtual adapter in Network Connections.".into(),
+                            ],
+                        })
+                    } else {
+                        None
+                    };
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Critical
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "active_vpn_up".into(),
+                                label: "Active VPN tunnel Up".into(),
+                                value: vpn_in.active_vpn_up.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "split_default_routes".into(),
+                                label: "Split-default routes (0.0.0.0/1 + 128.0.0.0/1)".into(),
+                                value: vpn_in.split_default_routes_present.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "residual_vpn_routes".into(),
+                                label: "Stale routes on down tunnels".into(),
+                                value: if vpn_in.residual_vpn_routes_on_down_iface.is_empty() {
+                                    "0".into()
+                                } else {
+                                    vpn_in.residual_vpn_routes_on_down_iface.join("; ")
+                                },
+                                numeric_metric: Some(vpn_in.residual_vpn_routes_on_down_iface.len() as f64),
+                            },
+                            EvidenceItem {
+                                key: "vpn_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        live_repair,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Routing table kill-switch probe is Windows-only; Android VPN state lands in Phase 4.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase2.proxy.desync" => {
+                if let Some(ref snap) = self.win_net {
+                    let v = evaluate_proxy_desync(&snap.proxy);
+                    return make_probe_result(
+                        entry,
+                        v.status,
+                        if v.status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "wininet_proxy".into(),
+                                label: "WinINET (browser) proxy".into(),
+                                value: if snap.proxy.wininet_proxy_enabled {
+                                    snap.proxy
+                                        .wininet_proxy_server
+                                        .clone()
+                                        .unwrap_or_else(|| "Enabled (empty)".into())
+                                } else {
+                                    "Direct (disabled)".into()
+                                },
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "wininet_pac".into(),
+                                label: "WinINET AutoConfigURL (PAC)".into(),
+                                value: snap
+                                    .proxy
+                                    .wininet_pac_url
+                                    .clone()
+                                    .unwrap_or_else(|| "None".into()),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "winhttp_proxy".into(),
+                                label: "WinHTTP (system services) proxy".into(),
+                                value: snap
+                                    .proxy
+                                    .winhttp_proxy_server
+                                    .clone()
+                                    .unwrap_or_else(|| "DIRECT".into()),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "corporate_pac_protected".into(),
+                                label: "Corporate / PAC safeguard".into(),
+                                value: if v.corporate_pac_protected {
+                                    "Active (blind PAC wipe blocked)".into()
+                                } else {
+                                    "Personal device".into()
+                                },
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "proxy_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: v.detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        if v.status == DiagnosisStatus::Confirmed {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("WinINET/WinHTTP proxy probe applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase3.captive_portal.ncsi" => {
+                let ncsi = self.ncsi();
+                let mut evidence = vec![
+                    EvidenceItem {
+                        key: "ncsi_verdict".into(),
+                        label: "NCSI classification".into(),
+                        value: format!("{:?}", ncsi.verdict),
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "ncsi_http_status".into(),
+                        label: "HTTP status".into(),
+                        value: ncsi
+                            .http_status
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "No response".into()),
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "raw_internet_tcp_ok".into(),
+                        label: "Direct TCP 1.1.1.1:443".into(),
+                        value: ncsi.raw_internet_tcp_ok.to_string(),
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "ncsi_detail".into(),
+                        label: "Evaluation".into(),
+                        value: ncsi.detail.clone(),
+                        numeric_metric: None,
+                    },
+                ];
+                if let Some(ref url) = ncsi.portal_url {
+                    evidence.push(EvidenceItem {
+                        key: "captive_portal_url".into(),
+                        label: "Detected sign-in URL".into(),
+                        value: url.clone(),
+                        numeric_metric: None,
+                    });
+                }
+                make_probe_result(
+                    entry,
+                    ncsi.status,
+                    if ncsi.status == DiagnosisStatus::Confirmed {
+                        FindingSeverity::Warning
+                    } else {
+                        FindingSeverity::Info
+                    },
+                    if ncsi.status == DiagnosisStatus::Indeterminate {
+                        Some(ncsi.detail.clone())
+                    } else {
+                        None
+                    },
+                    evidence,
+                    if ncsi.status == DiagnosisStatus::Confirmed && ncsi.portal_url.is_some() {
+                        entry.repair.clone()
+                    } else {
+                        None
+                    },
+                    start,
+                )
+            }
+
+            "phase3.ipv6.happy_eyeballs" => {
+                let ds = self.dual_stack();
+                let status = evaluate_ipv6_masking(
+                    ds.has_global_ipv6,
+                    ds.ipv4_ok,
+                    ds.ipv4_latency_ms,
+                    ds.ipv6_ok,
+                    ds.ipv6_latency_ms,
+                );
+                let evidence = vec![
+                    EvidenceItem {
+                        key: "has_global_ipv6".into(),
+                        label: "Global IPv6 address assigned".into(),
+                        value: ds.has_global_ipv6.to_string(),
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "ipv4_tcp_443_ms".into(),
+                        label: "AF_INET TCP 1.1.1.1:443".into(),
+                        value: match ds.ipv4_latency_ms {
+                            Some(ms) => format!("OK ({ms} ms)"),
+                            None => format!(
+                                "Failed ({})",
+                                ds.ipv4_error.as_deref().unwrap_or("timeout")
+                            ),
+                        },
+                        numeric_metric: ds.ipv4_latency_ms.map(|m| m as f64),
+                    },
+                    EvidenceItem {
+                        key: "ipv6_tcp_443_ms".into(),
+                        label: "AF_INET6 TCP [2606:4700:4700::1111]:443".into(),
+                        value: match ds.ipv6_latency_ms {
+                            Some(ms) => format!("OK ({ms} ms)"),
+                            None => ds
+                                .ipv6_error
+                                .clone()
+                                .unwrap_or_else(|| "Not tested".into()),
+                        },
+                        numeric_metric: ds.ipv6_latency_ms.map(|m| m as f64),
+                    },
+                    EvidenceItem {
+                        key: "happy_eyeballs_masking".into(),
+                        label: "Happy Eyeballs masking suspected".into(),
+                        value: ds.happy_eyeballs_masking_suspected.to_string(),
+                        numeric_metric: None,
+                    },
+                ];
+                make_probe_result(
+                    entry,
+                    status,
+                    if status == DiagnosisStatus::Confirmed {
+                        FindingSeverity::Warning
+                    } else {
+                        FindingSeverity::Info
+                    },
+                    if status == DiagnosisStatus::Indeterminate {
+                        Some("Both AF_INET and AF_INET6 TCP 443 probes failed.".into())
+                    } else {
+                        None
+                    },
+                    evidence,
+                    if status == DiagnosisStatus::Confirmed {
+                        entry.repair.clone()
+                    } else {
+                        None
+                    },
+                    start,
+                )
+            }
+
+            "phase3.mtu.pmtud_blackhole" => {
+                if env.platform != sondakit_core::PlatformKind::Windows {
+                    return make_probe_result(
+                        entry,
+                        DiagnosisStatus::Passthrough,
+                        FindingSeverity::Info,
+                        Some("Raw ICMP Don't-Fragment MTU probe is Windows-only.".into()),
+                        vec![],
+                        None,
+                        start,
+                    );
+                }
+                let pmtud = self.pmtud();
+                let steps_str = pmtud
+                    .steps_tested
+                    .iter()
+                    .map(|(sz, ok)| format!("{sz}:{}", if *ok { "ok" } else { "drop" }))
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                let evidence = vec![
+                    EvidenceItem {
+                        key: "interface_mtu".into(),
+                        label: "Interface MTU".into(),
+                        value: format!("{} bytes", pmtud.interface_mtu),
+                        numeric_metric: Some(pmtud.interface_mtu as f64),
+                    },
+                    EvidenceItem {
+                        key: "discovered_path_mtu".into(),
+                        label: "Discovered Path MTU (DF)".into(),
+                        value: pmtud
+                            .discovered_path_mtu
+                            .map(|m| format!("{m} bytes"))
+                            .unwrap_or_else(|| "Indeterminate (ICMP blocked)".into()),
+                        numeric_metric: pmtud.discovered_path_mtu.map(|m| m as f64),
+                    },
+                    EvidenceItem {
+                        key: "pmtud_steps".into(),
+                        label: "Binary search trace".into(),
+                        value: steps_str,
+                        numeric_metric: Some(pmtud.steps_tested.len() as f64),
+                    },
+                    EvidenceItem {
+                        key: "pmtud_detail".into(),
+                        label: "Evaluation".into(),
+                        value: pmtud.detail.clone(),
+                        numeric_metric: None,
+                    },
+                ];
+                make_probe_result(
+                    entry,
+                    pmtud.status,
+                    if pmtud.status == DiagnosisStatus::Confirmed {
+                        FindingSeverity::Warning
+                    } else {
+                        FindingSeverity::Info
+                    },
+                    if pmtud.status == DiagnosisStatus::Indeterminate {
+                        Some(pmtud.detail.clone())
+                    } else {
+                        None
+                    },
+                    evidence,
+                    if pmtud.status == DiagnosisStatus::Confirmed {
+                        entry.repair.clone()
+                    } else {
+                        None
+                    },
+                    start,
+                )
+            }
+
+            "phase3.sockets.tw_cw" => {
+                if let Some(ref snap) = self.win_net {
+                    let v = evaluate_tcp_sockets(&snap.tcp_sockets, snap.ephemeral_port_range);
+                    let mut evidence = vec![
+                        EvidenceItem {
+                            key: "total_time_wait".into(),
+                            label: "Total TIME_WAIT sockets".into(),
+                            value: v.total_time_wait.to_string(),
+                            numeric_metric: Some(v.total_time_wait as f64),
+                        },
+                        EvidenceItem {
+                            key: "max_single_target_time_wait".into(),
+                            label: "Max TIME_WAIT to single endpoint".into(),
+                            value: format!(
+                                "{} / {} ephemeral ({})",
+                                v.max_single_target_time_wait,
+                                snap.ephemeral_port_range,
+                                v.hottest_time_wait_target.as_deref().unwrap_or("none")
+                            ),
+                            numeric_metric: Some(v.max_single_target_time_wait as f64),
+                        },
+                        EvidenceItem {
+                            key: "total_close_wait".into(),
+                            label: "Total CLOSE_WAIT sockets".into(),
+                            value: v.total_close_wait.to_string(),
+                            numeric_metric: Some(v.total_close_wait as f64),
+                        },
+                        EvidenceItem {
+                            key: "sockets_verdict".into(),
+                            label: "Evaluation".into(),
+                            value: v.detail,
+                            numeric_metric: None,
+                        },
+                    ];
+                    if let Some((pid, name, count)) = v.top_close_wait_process {
+                        evidence.push(EvidenceItem {
+                            key: "top_close_wait_process".into(),
+                            label: "Top CLOSE_WAIT owning process".into(),
+                            value: format!("{name} (PID {pid}) — {count} sockets"),
+                            numeric_metric: Some(count as f64),
+                        });
+                    }
+                    return make_probe_result(
+                        entry,
+                        v.status,
+                        if v.status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        evidence,
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Per-PID TCP socket table requires Windows GetExtendedTcpTable.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase3.connectivity.dns_cache" => {
+                let dns = self.dns_comparison();
+                let stale_suspected = dns.system_answers.is_empty() && !dns.public_answers.is_empty();
+                let status = if stale_suspected {
+                    DiagnosisStatus::Confirmed
+                } else {
+                    DiagnosisStatus::Rejected
+                };
+                let repair = if stale_suspected {
+                    Some(RepairDescriptor {
+                        action_id: "repair.norisk.flush_dns".into(),
+                        risk: RepairRisk::NoRisk,
+                        title_key: "repair.dns.flush.title".into(),
+                        description_key: "repair.dns.flush.desc".into(),
+                        affects_managed_policy: false,
+                        requires_uac: false,
+                        before_preview: "Local resolver failed while 1.1.1.1 succeeded".into(),
+                        after_preview: "Flush Windows DNS cache via dnsapi.dll (RR_NORISK)".into(),
+                        android_panel: Some("dns".into()),
+                        navigation_steps: vec![],
+                    })
+                } else {
+                    None
+                };
+                make_probe_result(
+                    entry,
+                    status,
+                    if stale_suspected {
+                        FindingSeverity::Warning
+                    } else {
+                        FindingSeverity::Info
+                    },
+                    None,
+                    vec![
+                        EvidenceItem {
+                            key: "resolver_server".into(),
+                            label: "Primary system DNS".into(),
+                            value: dns.system_dns_server.clone(),
+                            numeric_metric: None,
+                        },
+                        EvidenceItem {
+                            key: "resolver_answers".into(),
+                            label: "System DNS answers".into(),
+                            value: if dns.system_answers.is_empty() {
+                                "None".into()
+                            } else {
+                                dns.system_answers.join(", ")
+                            },
+                            numeric_metric: None,
+                        },
+                    ],
+                    repair,
+                    start,
+                )
+            }
+
+            "phase4.dns.split_resolution" => {
+                let dns = self.dns_comparison();
+                let evidence = vec![
+                    EvidenceItem {
+                        key: "dns_domain_tested".into(),
+                        label: "Domain tested".into(),
+                        value: dns.domain_tested.clone(),
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "dns_system_server".into(),
+                        label: "System DNS server".into(),
+                        value: format!(
+                            "{} -> [{}]",
+                            dns.system_dns_server,
+                            dns.system_answers.join(", ")
+                        ),
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "dns_public_server".into(),
+                        label: "Public reference (1.1.1.1)".into(),
+                        value: format!("[{}]", dns.public_answers.join(", ")),
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "dns_https_type65".into(),
+                        label: "RFC 9460 HTTPS (Type 65) record".into(),
+                        value: if dns.https_record_present {
+                            "Present".into()
+                        } else {
+                            "Not present".into()
+                        },
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "dns_doh_canary".into(),
+                        label: "Firefox DoH canary (use-application-dns.net)".into(),
+                        value: if dns.firefox_doh_canary_blocked {
+                            "NXDOMAIN (network disables browser DoH)".into()
+                        } else {
+                            "Not blocked".into()
+                        },
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "dns_verdict".into(),
+                        label: "Evaluation".into(),
+                        value: dns.detail.clone(),
+                        numeric_metric: None,
+                    },
+                ];
+                make_probe_result(
+                    entry,
+                    dns.status,
+                    if dns.status == DiagnosisStatus::Confirmed {
+                        FindingSeverity::Warning
+                    } else {
+                        FindingSeverity::Info
+                    },
+                    if dns.status == DiagnosisStatus::Indeterminate {
+                        Some(dns.detail.clone())
+                    } else {
+                        None
+                    },
+                    evidence,
+                    if dns.status == DiagnosisStatus::Confirmed {
+                        entry.repair.clone()
+                    } else {
+                        None
+                    },
+                    start,
+                )
+            }
+
+            "phase4.time.clock_skew" => {
+                let ntp = self.ntp();
+                let mut evidence = vec![
+                    EvidenceItem {
+                        key: "ntp_server".into(),
+                        label: "SNTP reference server".into(),
+                        value: format!(
+                            "{} (stratum {})",
+                            ntp.server_used,
+                            ntp.stratum
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "n/a".into())
+                        ),
+                        numeric_metric: None,
+                    },
+                    EvidenceItem {
+                        key: "clock_offset_abs_seconds".into(),
+                        label: "Clock offset".into(),
+                        value: ntp
+                            .offset_seconds
+                            .map(|o| format!("{o:+.2} s"))
+                            .unwrap_or_else(|| "Unreachable (UDP 123 blocked)".into()),
+                        numeric_metric: ntp.offset_seconds.map(|o| o.abs()),
+                    },
+                    EvidenceItem {
+                        key: "ntp_detail".into(),
+                        label: "Evaluation".into(),
+                        value: ntp.detail.clone(),
+                        numeric_metric: None,
+                    },
+                ];
+                if let Some(ref snap) = self.win_net {
+                    evidence.push(EvidenceItem {
+                        key: "w32time_config".into(),
+                        label: "Windows Time (W32Time)".into(),
+                        value: format!(
+                            "Type={} | Server={}",
+                            snap.dns_trust.w32time_type, snap.dns_trust.w32time_server
+                        ),
+                        numeric_metric: None,
+                    });
+                }
+                let sev = match ntp.severity {
+                    ClockSkewSeverity::KerberosAndTlsBroken => FindingSeverity::Critical,
+                    ClockSkewSeverity::TotpAtRisk | ClockSkewSeverity::NtpBlockedOrUnreachable => {
+                        FindingSeverity::Warning
+                    }
+                    ClockSkewSeverity::Ok => FindingSeverity::Info,
+                };
+                make_probe_result(
+                    entry,
+                    ntp.status,
+                    sev,
+                    if ntp.status == DiagnosisStatus::Indeterminate {
+                        Some(ntp.detail.clone())
+                    } else {
+                        None
+                    },
+                    evidence,
+                    if ntp.status == DiagnosisStatus::Confirmed {
+                        entry.repair.clone()
+                    } else {
+                        None
+                    },
+                    start,
+                )
+            }
+
+            "phase4.trust.rootca_llmnr" => {
+                if let Some(ref snap) = self.win_net {
+                    let trust = &snap.dns_trust;
+                    let root_store_broken = trust.root_ca_count < 10;
+                    let status = if root_store_broken {
+                        DiagnosisStatus::Confirmed
+                    } else {
+                        DiagnosisStatus::Rejected
+                    };
+                    let mut evidence = vec![
+                        EvidenceItem {
+                            key: "root_ca_count".into(),
+                            label: "Windows ROOT CA certificates".into(),
+                            value: trust.root_ca_count.to_string(),
+                            numeric_metric: Some(trust.root_ca_count as f64),
+                        },
+                        EvidenceItem {
+                            key: "llmnr_enabled".into(),
+                            label: "LLMNR multicast fallback".into(),
+                            value: if trust.llmnr_enabled {
+                                "Enabled (Windows default)".into()
+                            } else {
+                                "Disabled via policy".into()
+                            },
+                            numeric_metric: None,
+                        },
+                    ];
+                    if trust.llmnr_enabled
+                        && matches!(
+                            env.management_mode,
+                            ManagementMode::DomainJoined | ManagementMode::MdmManaged
+                        )
+                    {
+                        evidence.push(EvidenceItem {
+                            key: "llmnr_managed_note".into(),
+                            label: "Enterprise hardening note".into(),
+                            value: "LLMNR is enabled on a managed device; IT may disable it via GPO once unicast DNS covers all hosts.".into(),
+                            numeric_metric: None,
+                        });
+                    }
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if root_store_broken {
+                            FindingSeverity::Critical
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        evidence,
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Windows Root CA & LLMNR registry check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            _ => make_probe_result(
+                entry,
+                DiagnosisStatus::Passthrough,
+                FindingSeverity::Info,
+                Some("Registered in catalog; subsystem probe lands in Phases 5–6.".into()),
+                vec![],
+                None,
+                start,
+            ),
         }
     }
 }
@@ -570,11 +1605,12 @@ fn run_cascade(
 
     let run = match mode {
         RunMode::FullCascade | RunMode::ProblemPicker => {
-            let exec = LivePhase2Executor {
-                platform: state.platform.as_ref(),
-                android_snap: android_snap.as_ref(),
-            };
-            engine.run(mode, target_domain, env, &exec)
+            let exec = LiveCascadeExecutor::new(state.platform.as_ref(), &env, android_snap.as_ref());
+            let r = engine.run(mode, target_domain, env, &exec);
+            if let Ok(mut guard) = state.last_captive_portal_url.lock() {
+                *guard = exec.detected_portal_url();
+            }
+            r
         }
         RunMode::DemoShortCircuit | RunMode::DemoHealthy | RunMode::DemoWorseningTrend => {
             let exec = DemoFixtureExecutor {
@@ -632,6 +1668,74 @@ fn execute_repair_action(
     let store = state.store.lock().map_err(|e| e.to_string())?;
 
     let outcome = match action_id.as_str() {
+        // Class 1 (Live Windows): Native Win32 DnsFlushResolverCache (RR_NORISK, zero admin)
+        "repair.norisk.flush_dns" => execute_guarded_repair(
+            "repair.norisk.flush_dns",
+            "repair.dns.flush.title",
+            RepairRisk::NoRisk,
+            env.management_mode,
+            false,
+            true,
+            "resolver_cache_populated".into(),
+            "{}".into(),
+            None,
+            || {
+                let msg = state.platform.flush_dns_cache().map_err(|e| e.to_string())?;
+                Ok((
+                    "dns_cache_flushed".to_string(),
+                    serde_json::json!({ "result": msg }).to_string(),
+                    msg,
+                ))
+            },
+            || true,
+        )
+        .map_err(|e| e.to_string())?,
+
+        // Class 1 (Live): Open detected captive portal URL in browser (RR_NORISK)
+        "repair.norisk.open_captive_portal" => {
+            let portal_url = state
+                .last_captive_portal_url
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "http://www.msftconnecttest.com/redirect".to_string());
+            execute_guarded_repair(
+                "repair.norisk.open_captive_portal",
+                "repair.captive.open.title",
+                RepairRisk::NoRisk,
+                env.management_mode,
+                false,
+                true,
+                "captive_portal_unauthenticated".into(),
+                serde_json::json!({ "url": portal_url }).to_string(),
+                None,
+                || {
+                    if env.platform == sondakit_core::PlatformKind::Android {
+                        let res = app
+                            .sondakit_android()
+                            .open_settings_panel("internet".to_string())?;
+                        Ok((
+                            res.action_used.clone(),
+                            serde_json::json!({ "action": res.action_used }).to_string(),
+                            res.note,
+                        ))
+                    } else {
+                        let opened = state
+                            .platform
+                            .open_external_url(&portal_url)
+                            .map_err(|e| e.to_string())?;
+                        Ok((
+                            opened.clone(),
+                            serde_json::json!({ "openedUrl": opened }).to_string(),
+                            format!("Opened captive portal sign-in page ({opened})."),
+                        ))
+                    }
+                },
+                || true,
+            )
+            .map_err(|e| e.to_string())?
+        }
+
         // Class 1: RR_NORISK (automatic, non-persistent, zero data-loss risk)
         "repair.demo.flush_session_cache" => {
             let before = store
@@ -1158,6 +2262,7 @@ pub fn run() {
                 store: Mutex::new(store),
                 paths,
                 platform,
+                last_captive_portal_url: Mutex::new(None),
             });
             Ok(())
         })
@@ -1179,4 +2284,81 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sondakit application");
+}
+
+#[cfg(test)]
+mod phase3_live_tests {
+    use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_phase3_network_cascade_runs_non_admin_and_populates_phases_0_to_4() {
+        use sondakit_core::StorageMode;
+
+        let platform = create_platform_adapter();
+        let env = platform
+            .collect_environment(StorageMode::Portable, "./data".into())
+            .expect("collect_environment should succeed");
+        let exec = LiveCascadeExecutor::new(platform.as_ref(), &env, None);
+        let engine = CascadeEngine::new(default_catalog());
+        let run = engine.run(RunMode::FullCascade, ProblemDomain::All, env, &exec);
+
+        assert_eq!(run.phases.len(), 6);
+        let all_results: Vec<&ProbeResult> =
+            run.phases.iter().flat_map(|p| p.results.iter()).collect();
+        assert!(all_results.iter().any(|r| r.probe_id == "phase0.env.context"));
+        assert!(all_results
+            .iter()
+            .any(|r| r.probe_id == "phase1.link.interface_state"));
+
+        // If link is up (not short-circuited), Phase 1–4 Windows probes must execute with evidence
+        if run.root_cause_probe_id.is_none() {
+            for expected_id in [
+                "phase1.ipv4.arp_conflict",
+                "phase2.vpn.kill_switch",
+                "phase2.proxy.desync",
+                "phase3.captive_portal.ncsi",
+                "phase3.ipv6.happy_eyeballs",
+                "phase3.mtu.pmtud_blackhole",
+                "phase3.sockets.tw_cw",
+                "phase4.dns.split_resolution",
+                "phase4.time.clock_skew",
+                "phase4.trust.rootca_llmnr",
+            ] {
+                let found = all_results
+                    .iter()
+                    .find(|r| r.probe_id == expected_id)
+                    .unwrap_or_else(|| panic!("expected probe {expected_id} to run"));
+                assert!(
+                    !found.evidence.is_empty(),
+                    "probe {expected_id} should attach structured evidence"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_contains_all_phase3_network_domains() {
+        let catalog = default_catalog();
+        for id in [
+            "phase1.link.interface_state",
+            "phase1.wifi.sticky_interference",
+            "phase1.eth.eee_duplex",
+            "phase1.ipv4.arp_conflict",
+            "phase2.vpn.kill_switch",
+            "phase2.proxy.desync",
+            "phase3.captive_portal.ncsi",
+            "phase3.ipv6.happy_eyeballs",
+            "phase3.mtu.pmtud_blackhole",
+            "phase3.sockets.tw_cw",
+            "phase4.dns.split_resolution",
+            "phase4.time.clock_skew",
+            "phase4.trust.rootca_llmnr",
+        ] {
+            assert!(
+                catalog.iter().any(|c| c.id == id),
+                "catalog missing required Phase 3 probe {id}"
+            );
+        }
+    }
 }

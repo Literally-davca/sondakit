@@ -207,6 +207,59 @@ impl PlatformAdapter for WindowsAdapter {
         }
         Ok(uri.to_string())
     }
+
+    fn collect_network_diagnostics(
+        &self,
+        management_mode: ManagementMode,
+        recent_events: &[SystemEventEntry],
+        adapters: &[NetworkAdapterSummary],
+    ) -> Result<crate::WindowsNetworkSnapshot, PlatformError> {
+        Ok(crate::windows_net::collect_windows_network_snapshot(
+            management_mode,
+            recent_events,
+            adapters,
+        ))
+    }
+
+    fn send_icmp_df_probe(
+        &self,
+        target: Ipv4Addr,
+        payload_bytes: u16,
+        timeout: std::time::Duration,
+    ) -> Result<bool, PlatformError> {
+        Ok(crate::windows_net::send_icmp_df_probe(
+            target,
+            payload_bytes,
+            timeout,
+        ))
+    }
+
+    fn flush_dns_cache(&self) -> Result<String, PlatformError> {
+        crate::windows_net::flush_windows_dns_cache()?;
+        Ok("Flushed Windows DNS resolver cache via dnsapi.dll (DnsFlushResolverCache).".into())
+    }
+
+    fn open_external_url(&self, url: &str) -> Result<String, PlatformError> {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(PlatformError::PermissionDenied(
+                "Only http:// and https:// URLs are allowed".into(),
+            ));
+        }
+        let url_w = to_wide_null(OsStr::new(url));
+        let verb_w = to_wide_null(OsStr::new("open"));
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: PCWSTR(verb_w.as_ptr()),
+            lpFile: PCWSTR(url_w.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe {
+            ShellExecuteExW(&mut sei)
+                .map_err(|e| PlatformError::Native(format!("failed to open URL: {e}")))?;
+        }
+        Ok(url.to_string())
+    }
 }
 
 /// Checks all 5 Windows Pending Reboot sources without admin rights, distinguishing

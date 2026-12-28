@@ -58,7 +58,7 @@ export const en = {
     'Runs local probes from physical link to apps. Zero telemetry, zero external plugins, and every guided change can be rolled back.',
   'dashboard.startCascade': 'Run smart diagnostics',
   'dashboard.runSourceLabel': 'Diagnostic source',
-  'dashboard.source.live': 'Live device (Phase 0–1)',
+  'dashboard.source.live': 'Live device (Phases 0–4)',
   'dashboard.source.shortCircuit': 'Fixture: Link down (short-circuit)',
   'dashboard.source.healthy': 'Fixture: Healthy baseline',
   'dashboard.source.worsening': 'Fixture: Worsening trend & 3 risk classes',
@@ -133,6 +133,56 @@ export const en = {
     'No non-loopback network adapter is currently Up. Higher-layer checks (IP, DNS, VPN) cannot succeed until link connectivity returns.',
   'probe.phase1.link.remediation':
     'Reconnect Wi-Fi or check your Ethernet cable, then re-run Sondakit.',
+  'probe.phase1.wifiSticky.title': 'Wi-Fi sticky client or weak signal',
+  'probe.phase1.wifiSticky.cause':
+    'Device is holding a distant access point despite a much stronger AP on the same SSID, or signal strength is critically degraded.',
+  'probe.phase1.wifiSticky.remediation':
+    'Reconnect Wi-Fi to trigger a fresh AP selection and check access-point coverage overlap.',
+  'probe.phase1.ethEee.title': 'Ethernet EEE link instability or duplex mismatch',
+  'probe.phase1.ethEee.cause':
+    'Wired adapter shows Half-Duplex negotiation or Energy Efficient Ethernet (EEE) enabled alongside recent link-disconnect events.',
+  'probe.phase1.ethEee.remediation':
+    'Align Speed & Duplex to Auto-Negotiation on both sides and test disabling EEE.',
+  'probe.phase1.arpConflict.title': 'IPv4 address conflict detected (RFC 5227)',
+  'probe.phase1.arpConflict.cause':
+    'Another device on the local network is claiming the same IPv4 address (Windows Tcpip Event ID 4199).',
+  'probe.phase1.arpConflict.remediation':
+    'Renew the DHCP lease or remove overlapping static IP assignments from the DHCP pool.',
+  'probe.phase2.proxyDesync.title': 'Proxy mismatch between browser (WinINET) and system (WinHTTP)',
+  'probe.phase2.proxyDesync.cause':
+    'Browsers and Windows system services (Windows Update, Defender) use different proxy settings or a stale WinHTTP proxy remains.',
+  'probe.phase2.proxyDesync.remediation':
+    'Synchronize proxy settings on personal PCs, or coordinate with IT on domain/PAC-managed devices.',
+  'probe.phase3.captivePortal.title': 'Captive portal sign-in required or NCSI blocked',
+  'probe.phase3.captivePortal.cause':
+    'Network intercepts HTTP probes for sign-in, or blocks Windows NCSI checks causing a false "No Internet" status.',
+  'probe.phase3.captivePortal.remediation':
+    'Open the captive portal sign-in page in your browser, or check firewall/proxy rules for msftconnecttest.com.',
+  'probe.phase3.ipv6.title': 'Hidden IPv6 failure behind Happy Eyeballs',
+  'probe.phase3.ipv6.cause':
+    'Global IPv6 is assigned, but direct AF_INET6 TCP connections fail or stall while IPv4 works (browsers hide this after ~250 ms).',
+  'probe.phase3.ipv6.remediation':
+    'Verify IPv6 Router Advertisements / DHCPv6 on your router or report broken IPv6 routing to your ISP.',
+  'probe.phase3.pmtud.title': 'Path MTU black hole detected (DF probe)',
+  'probe.phase3.pmtud.cause':
+    'Packets larger than the path bottleneck are silently dropped with Don\'t Fragment set, freezing large HTTPS or VPN transfers.',
+  'probe.phase3.pmtud.remediation':
+    'Enable TCP MSS clamping on the router/VPN gateway or verify ICMP Fragmentation Needed is allowed.',
+  'probe.phase3.sockets.title': 'TCP socket leak (CLOSE_WAIT) or ephemeral port exhaustion',
+  'probe.phase3.sockets.cause':
+    'A process is leaking CLOSE_WAIT sockets or concentrating TIME_WAIT sockets onto a single endpoint near the ephemeral port limit.',
+  'probe.phase3.sockets.remediation':
+    'Restart or fix the owning process identified in technical evidence (never use destructive TCP timeout hacks).',
+  'probe.phase4.clockSkew.title': 'System clock skew detected (NTP)',
+  'probe.phase4.clockSkew.cause':
+    'Local clock drift exceeds 30s (breaking TOTP 2FA) or 300s (breaking Kerberos and TLS validation).',
+  'probe.phase4.clockSkew.remediation':
+    'Synchronize system time with NTP (or domain hierarchy DOMHIER on corporate PCs).',
+  'probe.phase4.trustLlmnr.title': 'Root CA trust store or LLMNR fallback notice',
+  'probe.phase4.trustLlmnr.cause':
+    'Checks system Root CA store health and flags active LLMNR multicast name fallback when unicast DNS is working.',
+  'probe.phase4.trustLlmnr.remediation':
+    'Repair the system trust store if empty, or disable LLMNR via Group Policy once unicast DNS covers all local names.',
   'probe.phase2.vpnKillSwitch.title': 'Stale VPN kill-switch routes blocking traffic',
   'probe.phase2.vpnKillSwitch.cause':
     'Residual routing rules remain active after a VPN client disconnected, dropping normal traffic.',
@@ -163,6 +213,24 @@ export const en = {
   'repair.pendingReboot.desc': 'Guided steps to clear pending servicing flags safely without touching CBS keys.',
   'repair.link.nav.title': 'Reconnect via OS Network Settings',
   'repair.link.nav.desc': 'Opens native OS network settings with step-by-step guidance.',
+  'repair.wifi.reassoc.title': 'Reconnect Wi-Fi to pick stronger AP',
+  'repair.wifi.reassoc.desc': 'Opens Wi-Fi settings to re-associate with the closest access point.',
+  'repair.eth.eee.title': 'Adjust Ethernet EEE & Auto-Negotiation',
+  'repair.eth.eee.desc': 'Guided steps to verify Auto-Negotiation and test disabling EEE.',
+  'repair.arp.conflict.title': 'Resolve duplicate IPv4 address',
+  'repair.arp.conflict.desc': 'Guided steps to renew DHCP or separate static IP from DHCP pool.',
+  'repair.proxy.desync.title': 'Review WinINET / WinHTTP proxy settings',
+  'repair.proxy.desync.desc': 'Opens OS proxy settings without blindly deleting corporate PAC scripts.',
+  'repair.captive.open.title': 'Open captive portal sign-in page',
+  'repair.captive.open.desc': 'Launches the detected sign-in page in your browser (RR_NORISK).',
+  'repair.ipv6.nav.title': 'Inspect IPv6 routing & router settings',
+  'repair.ipv6.nav.desc': 'Guided steps to diagnose broken IPv6 prefix or firewall drops.',
+  'repair.pmtud.nav.title': 'Fix Path MTU / MSS clamping',
+  'repair.pmtud.nav.desc': 'Guided router/VPN MSS clamping and ICMP Fragmentation Needed check.',
+  'repair.dns.flush.title': 'Flush system DNS resolver cache',
+  'repair.dns.flush.desc': 'Calls native Win32 DnsFlushResolverCache without admin rights (RR_NORISK).',
+  'repair.time.sync.title': 'Synchronize system clock',
+  'repair.time.sync.desc': 'Opens Date & Time settings to resync via NTP / DOMHIER.',
   'repair.guided.demo.title': 'Apply reversible configuration fix',
   'repair.guided.demo.desc':
     'Applies a guided change with Before -> After preview, post-repair verification, and 1-click rollback.',

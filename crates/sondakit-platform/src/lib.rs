@@ -1,7 +1,13 @@
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use sondakit_core::{
-    EnvironmentContext, NetworkAdapterSummary, PendingRebootDetails, PlatformKind, StorageMode,
-    SystemEventEntry,
+    EnvironmentContext, ManagementMode, NetworkAdapterSummary, PendingRebootDetails, PlatformKind,
+    StorageMode, SystemEventEntry,
+};
+use sondakit_probes::filters::{
+    EthernetLinkInput, ProxyStateInput, TcpSocketEntry, VpnKillSwitchInput, WifiStickyInput,
 };
 use thiserror::Error;
 
@@ -10,6 +16,39 @@ pub mod linux;
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "windows")]
+pub mod windows_net;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArpConflictSnapshot {
+    pub conflict_detected: bool,
+    pub event_4199_count: usize,
+    pub arp_table_entries: usize,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsTrustSnapshot {
+    pub root_ca_count: usize,
+    pub llmnr_enabled: bool,
+    pub w32time_type: String,
+    pub w32time_server: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsNetworkSnapshot {
+    pub wifi: Option<WifiStickyInput>,
+    pub ethernet: Option<EthernetLinkInput>,
+    pub arp_conflict: ArpConflictSnapshot,
+    pub vpn_routes: VpnKillSwitchInput,
+    pub proxy: ProxyStateInput,
+    pub tcp_sockets: Vec<TcpSocketEntry>,
+    pub ephemeral_port_range: usize,
+    pub dns_trust: DnsTrustSnapshot,
+}
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -70,6 +109,19 @@ pub trait PlatformAdapter: Send + Sync {
     fn read_pending_reboot(&self) -> Result<PendingRebootDetails, PlatformError>;
 
     fn open_os_settings(&self, target: &str) -> Result<String, PlatformError>;
+
+    fn collect_network_diagnostics(
+        &self,
+        management_mode: ManagementMode,
+        recent_events: &[SystemEventEntry],
+        adapters: &[NetworkAdapterSummary],
+    ) -> Result<WindowsNetworkSnapshot, PlatformError>;
+
+    fn send_icmp_df_probe(&self, target: Ipv4Addr, payload_bytes: u16, timeout: Duration) -> Result<bool, PlatformError>;
+
+    fn flush_dns_cache(&self) -> Result<String, PlatformError>;
+
+    fn open_external_url(&self, url: &str) -> Result<String, PlatformError>;
 }
 
 pub fn create_platform_adapter() -> Box<dyn PlatformAdapter> {

@@ -1,8 +1,14 @@
 use serde::{Deserialize, Serialize};
 use sondakit_core::{CascadePhase, DiagnosisStatus, PlatformKind, RepairRisk};
 
+pub mod captive;
+pub mod dns;
+pub mod dual_stack;
+pub mod filters;
+pub mod ntp;
+pub mod pmtud;
+
 /// Declarative descriptor for a probe registered in the Sondakit catalog.
-/// Expanded in Phase 2 to drive the cascade engine and generic UI rendering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeDescriptor {
@@ -24,7 +30,6 @@ pub struct ProbeOutcome {
     pub evidence: Vec<(String, String)>,
 }
 
-/// Phase 1 baseline descriptor confirming Phase 0 environment inspection is registered.
 pub fn phase1_environment_probe_descriptor() -> ProbeDescriptor {
     ProbeDescriptor {
         id: "phase0.environment.context".to_string(),
