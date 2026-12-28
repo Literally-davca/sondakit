@@ -15,7 +15,7 @@ Phase 1 delivers the standalone **Sondakit** workspace (`Tauri 2 + Rust + Svelte
 | **Frontend typecheck, tests & regressions** | `npm run check`, `npm test`, `npm run build` | **0 errors, 0 warnings**, **3 / 3 Vitest tests passed** (EN i18n completeness, zero native `<select>`, solid opaque `--surface-popover` regression test in both light & dark tokens) |
 | **Windows production builds** | Local `npx tauri build --bundles nsis` + portable ZIP script | **Passed**: NSIS installer `3.25 MiB`, USB portable ZIP `4.06 MiB` with `SHA256SUMS-windows.txt` |
 | **UI visual check (Light/Dark, Desktop/Mobile)** | Headless Edge screenshots at `1280x900` and `500x860` | **Passed** (caught & fixed initial narrow-mobile header overflow before sign-off) |
-| **GitHub Actions CI (Windows + Android APK)** | Public repo `Literally-davca/sondakit` CI run | *Pending CI verification on push* |
+| **GitHub Actions CI (Windows + Android APK)** | Public repo `Literally-davca/sondakit`, run [`52348071701`](https://github.com/Literally-davca/sondakit/actions/runs/52348071701) | **All 3 jobs green**: `Rust & Frontend Tests` (`1m47s`), `Windows Installer & Portable ZIP` (`1m59s`), `Android APK (arm64-v8a)` (`7m23s`, `Sondakit-android-arm64-ci.apk` `14.56 MiB`, signed & zipaligned with `SondakitAndroidPlugin.kt` + `SondakitDiagnosticService.kt`) |
 
 ## Spike Findings & Known Risks
 

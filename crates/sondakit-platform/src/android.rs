@@ -1,7 +1,7 @@
 use chrono::Utc;
 use sondakit_core::{
-    EnvironmentContext, ManagementMode, NetworkAdapterSummary, PlatformKind, PlatformLimitNotice,
-    PowerSource, PowerStatus, PrivilegeLevel, StorageMode, SystemEventEntry,
+    EnvironmentContext, ManagementMode, NetworkAdapterSummary, PendingRebootDetails, PlatformKind,
+    PlatformLimitNotice, PowerSource, PowerStatus, PrivilegeLevel, StorageMode, SystemEventEntry,
 };
 
 use crate::{PlatformAdapter, PlatformError, UacSpikeOutcome, UacSpikeStatus};
@@ -73,6 +73,22 @@ impl PlatformAdapter for AndroidAdapter {
         Err(PlatformError::Unsupported {
             platform: PlatformKind::Android,
             feature: "windows_uac_escalation",
+        })
+    }
+
+    fn read_pending_reboot(&self) -> Result<PendingRebootDetails, PlatformError> {
+        Ok(PendingRebootDetails {
+            supported: false,
+            pending: false,
+            sources_triggered: vec![],
+            checked_sources: vec![],
+        })
+    }
+
+    fn open_os_settings(&self, _target: &str) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Android,
+            feature: "use_kotlin_settings_panel_bridge",
         })
     }
 }

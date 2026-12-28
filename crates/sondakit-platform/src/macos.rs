@@ -1,4 +1,7 @@
-use sondakit_core::{EnvironmentContext, NetworkAdapterSummary, PlatformKind, StorageMode, SystemEventEntry};
+use sondakit_core::{
+    EnvironmentContext, NetworkAdapterSummary, PendingRebootDetails, PlatformKind, StorageMode,
+    SystemEventEntry,
+};
 
 use crate::{PlatformAdapter, PlatformError, UacSpikeOutcome, UacSpikeStatus};
 
@@ -50,6 +53,20 @@ impl PlatformAdapter for MacOsStubAdapter {
         Err(PlatformError::Unsupported {
             platform: PlatformKind::MacOs,
             feature: "uac_elevation",
+        })
+    }
+
+    fn read_pending_reboot(&self) -> Result<PendingRebootDetails, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::MacOs,
+            feature: "pending_reboot_inspection",
+        })
+    }
+
+    fn open_os_settings(&self, _target: &str) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::MacOs,
+            feature: "os_settings_navigation",
         })
     }
 }

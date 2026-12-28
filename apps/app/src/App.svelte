@@ -2,18 +2,29 @@
   import { onMount } from 'svelte';
   import BrandMark from './lib/components/BrandMark.svelte';
   import CustomSelect, { type SelectOption } from './lib/components/CustomSelect.svelte';
+  import FindingCard from './lib/components/FindingCard.svelte';
   import Icon, { type IconName } from './lib/components/Icon.svelte';
   import { t, type TranslationKey } from './lib/i18n';
   import {
+    diffDiagnosticRuns,
     fetchEnvironmentContext,
     fetchStorageState,
+    getDiagnosticRun,
     openAndroidSettingsPanel,
+    revertRollbackEntry,
+    runCascade,
     runPhase1SpikeReads,
     runUacSpikeAction,
     saveUiPreference,
     toggleAndroidForegroundService,
+    type CascadeRun,
     type EnvironmentContext,
     type Phase1SpikePayload,
+    type PhaseState,
+    type ProblemDomain,
+    type RepairExecutionOutcome,
+    type RunDiff,
+    type RunMode,
     type StorageStatePayload,
     type UacSpikeOutcome,
   } from './lib/api/bridge';
@@ -26,12 +37,24 @@
   let theme = $state<ThemeMode>('light');
   let viewMode = $state<ViewMode>('simple');
   let loading = $state(true);
+  let cascadeBusy = $state(false);
   let errorMessage = $state<string | null>(null);
 
   let env = $state<EnvironmentContext | null>(null);
   let spike = $state<Phase1SpikePayload | null>(null);
   let storage = $state<StorageStatePayload | null>(null);
+  let activeRun = $state<CascadeRun | null>(null);
+  let selectedRunSource = $state<RunMode>('full_cascade');
+  let showAllProbes = $state(false);
 
+  // Snapshot diff state
+  let diffOlderId = $state('');
+  let diffNewerId = $state('');
+  let activeDiff = $state<RunDiff | null>(null);
+  let rollbackNotice = $state<RepairExecutionOutcome | null>(null);
+  let rollbackErr = $state<string | null>(null);
+
+  // Platform spike controls (Tools tab)
   let showNetworkEvidence = $state(false);
   let showEventEvidence = $state(false);
   let uacConfirmed = $state(false);
@@ -40,7 +63,6 @@
   let uacError = $state<string | null>(null);
   let androidActionNote = $state<string | null>(null);
   let fgRunning = $state(false);
-  let cascadeHint = $state(false);
 
   let searchQuery = $state('');
   let searchOpen = $state(false);
@@ -54,13 +76,68 @@
     { id: 'log', icon: 'history', labelKey: 'nav.log' },
   ];
 
-  const quickPicks: { id: string; icon: IconName; titleKey: TranslationKey; descKey: TranslationKey; target: TabId }[] = [
-    { id: 'network', icon: 'router', titleKey: 'dashboard.pick.network', descKey: 'dashboard.pick.networkDesc', target: 'cascade' },
-    { id: 'printer', icon: 'print', titleKey: 'dashboard.pick.printer', descKey: 'dashboard.pick.printerDesc', target: 'cascade' },
-    { id: 'performance', icon: 'memory', titleKey: 'dashboard.pick.performance', descKey: 'dashboard.pick.performanceDesc', target: 'cascade' },
-    { id: 'audio', icon: 'volume_up', titleKey: 'dashboard.pick.audio', descKey: 'dashboard.pick.audioDesc', target: 'cascade' },
-    { id: 'vpn', icon: 'vpn_key', titleKey: 'dashboard.pick.vpn', descKey: 'dashboard.pick.vpnDesc', target: 'cascade' },
-    { id: 'tools', icon: 'build', titleKey: 'dashboard.pick.tools', descKey: 'dashboard.pick.toolsDesc', target: 'tools' },
+  const quickPicks: {
+    id: string;
+    icon: IconName;
+    titleKey: TranslationKey;
+    descKey: TranslationKey;
+    domain?: ProblemDomain;
+    targetTab: TabId;
+  }[] = [
+    {
+      id: 'network',
+      icon: 'router',
+      titleKey: 'dashboard.pick.network',
+      descKey: 'dashboard.pick.networkDesc',
+      domain: 'network',
+      targetTab: 'cascade',
+    },
+    {
+      id: 'printer',
+      icon: 'print',
+      titleKey: 'dashboard.pick.printer',
+      descKey: 'dashboard.pick.printerDesc',
+      domain: 'printer',
+      targetTab: 'cascade',
+    },
+    {
+      id: 'performance',
+      icon: 'memory',
+      titleKey: 'dashboard.pick.performance',
+      descKey: 'dashboard.pick.performanceDesc',
+      domain: 'performance_disk',
+      targetTab: 'cascade',
+    },
+    {
+      id: 'audio',
+      icon: 'volume_up',
+      titleKey: 'dashboard.pick.audio',
+      descKey: 'dashboard.pick.audioDesc',
+      domain: 'audio_bluetooth',
+      targetTab: 'cascade',
+    },
+    {
+      id: 'vpn',
+      icon: 'vpn_key',
+      titleKey: 'dashboard.pick.vpn',
+      descKey: 'dashboard.pick.vpnDesc',
+      domain: 'vpn_proxy_auth',
+      targetTab: 'cascade',
+    },
+    {
+      id: 'tools',
+      icon: 'build',
+      titleKey: 'dashboard.pick.tools',
+      descKey: 'dashboard.pick.toolsDesc',
+      targetTab: 'tools',
+    },
+  ];
+
+  const runSourceOptions: SelectOption[] = [
+    { value: 'full_cascade', label: t('dashboard.source.live'), icon: 'play_arrow' },
+    { value: 'demo_short_circuit', label: t('dashboard.source.shortCircuit'), icon: 'warning' },
+    { value: 'demo_healthy', label: t('dashboard.source.healthy'), icon: 'check_circle' },
+    { value: 'demo_worsening_trend', label: t('dashboard.source.worsening'), icon: 'timeline' },
   ];
 
   const modeOptions: SelectOption[] = [
@@ -73,6 +150,23 @@
     { value: 'dark', label: t('header.themeDark'), icon: 'dark_mode' },
   ];
 
+  const runSelectOptions = $derived<SelectOption[]>(
+    (storage?.runs ?? []).map((r) => ({
+      value: r.id,
+      label: `${r.mode} (${r.confirmedCount} findings · ${formatShortTime(r.createdAt)})`,
+    })),
+  );
+
+  const blockingFinding = $derived.by(() => {
+    if (!activeRun || !activeRun.rootCauseProbeId) return null;
+    for (const phase of activeRun.phases) {
+      for (const res of phase.results) {
+        if (res.probeId === activeRun.rootCauseProbeId) return res;
+      }
+    }
+    return null;
+  });
+
   const searchableItems = $derived(
     quickPicks
       .map((item) => ({
@@ -80,7 +174,8 @@
         icon: item.icon,
         title: t(item.titleKey),
         desc: t(item.descKey),
-        target: item.target,
+        domain: item.domain,
+        targetTab: item.targetTab,
       }))
       .filter((item) => {
         const q = searchQuery.trim().toLowerCase();
@@ -100,6 +195,7 @@
   function applyViewMode(next: ViewMode) {
     viewMode = next;
     if (next === 'advanced') {
+      showAllProbes = true;
       showNetworkEvidence = true;
       showEventEvidence = true;
     }
@@ -120,16 +216,35 @@
       storage = storageRes;
       fgRunning = spikeRes.androidSnapshot?.foregroundServiceRunning ?? false;
 
+      if (storageRes.runs.length >= 2) {
+        if (!diffNewerId) diffNewerId = storageRes.runs[0].id;
+        if (!diffOlderId) diffOlderId = storageRes.runs[1].id;
+      }
+
       if (!('__TAURI_INTERNALS__' in window)) {
-        const qTheme = new URLSearchParams(window.location.search).get('theme');
+        const params = new URLSearchParams(window.location.search);
+        const qTheme = params.get('theme');
         if (qTheme === 'dark' || qTheme === 'light') {
           theme = qTheme;
           document.documentElement.setAttribute('data-theme', theme);
+        }
+        const qTab = params.get('tab');
+        if (qTab === 'home' || qTab === 'cascade' || qTab === 'tools' || qTab === 'log') {
+          activeTab = qTab;
+        }
+        const qDemo = params.get('demo');
+        if (
+          qDemo === 'demo_short_circuit' ||
+          qDemo === 'demo_worsening_trend' ||
+          qDemo === 'demo_healthy'
+        ) {
+          await triggerCascade(qDemo, 'all');
         }
       } else if (storageRes.theme === 'dark' || storageRes.theme === 'light') {
         theme = storageRes.theme;
         document.documentElement.setAttribute('data-theme', theme);
       }
+
       if (storageRes.viewMode === 'advanced' || storageRes.viewMode === 'simple') {
         viewMode = storageRes.viewMode;
       }
@@ -137,6 +252,51 @@
       errorMessage = String(err);
     } finally {
       loading = false;
+    }
+  }
+
+  async function triggerCascade(mode: RunMode, domain: ProblemDomain) {
+    cascadeBusy = true;
+    errorMessage = null;
+    try {
+      const run = await runCascade(mode, domain);
+      activeRun = run;
+      activeTab = 'cascade';
+      const storageRes = await fetchStorageState();
+      storage = storageRes;
+      if (storageRes.runs.length >= 2) {
+        diffNewerId = storageRes.runs[0].id;
+        diffOlderId = storageRes.runs[1].id;
+      }
+    } catch (err) {
+      errorMessage = String(err);
+    } finally {
+      cascadeBusy = false;
+    }
+  }
+
+  async function openStoredRun(id: string) {
+    const loaded = await getDiagnosticRun(id);
+    if (loaded) {
+      activeRun = loaded;
+      activeTab = 'cascade';
+    }
+  }
+
+  async function runDiffComparison() {
+    if (!diffOlderId || !diffNewerId) return;
+    activeDiff = await diffDiagnosticRuns(diffOlderId, diffNewerId);
+  }
+
+  async function handleRevertRollback(rollbackId: string) {
+    rollbackNotice = null;
+    rollbackErr = null;
+    try {
+      const res = await revertRollbackEntry(rollbackId);
+      rollbackNotice = res;
+      storage = await fetchStorageState();
+    } catch (err) {
+      rollbackErr = String(err);
     }
   }
 
@@ -167,7 +327,7 @@
 
   async function handleToggleFgService() {
     try {
-      const res = await toggleAndroidForegroundService(!fgRunning, 'Phase 1 spike probe active');
+      const res = await toggleAndroidForegroundService(!fgRunning, 'Diagnostic probe active');
       fgRunning = res.running;
       androidActionNote = res.note;
     } catch (err) {
@@ -211,9 +371,25 @@
     return t(`env.storage.${mode}` as TranslationKey);
   }
 
+  function phaseTone(state: PhaseState): 'ok' | 'warn' | 'err' | 'pending' | 'primary' {
+    if (state === 'passed') return 'ok';
+    if (state === 'root_cause') return 'err';
+    if (state === 'warning') return 'warn';
+    if (state === 'running') return 'primary';
+    return 'pending';
+  }
+
   function formatTime(iso: string): string {
     try {
       return new Date(iso).toLocaleString();
+    } catch {
+      return iso;
+    }
+  }
+
+  function formatShortTime(iso: string): string {
+    try {
+      return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     } catch {
       return iso;
     }
@@ -283,9 +459,13 @@
                   type="button"
                   class="sk-search-item"
                   onclick={() => {
-                    activeTab = item.target;
                     searchOpen = false;
                     searchQuery = '';
+                    if (item.domain) {
+                      void triggerCascade('problem_picker', item.domain);
+                    } else {
+                      activeTab = item.targetTab;
+                    }
                   }}
                 >
                   <Icon name={item.icon} size={18} />
@@ -337,6 +517,22 @@
       {/if}
 
       {#if activeTab === 'home'}
+        <!-- Blocking finding from latest run ("Start here") -->
+        {#if blockingFinding}
+          <section class="sk-section">
+            <div class="sk-banner error">
+              <Icon name="error" size={20} />
+              <div class="sk-row-main">
+                <strong>{t('dashboard.startHere')}: {t(blockingFinding.titleKey as TranslationKey)}</strong>
+                <p class="sk-banner-sub">{t(blockingFinding.causeKey as TranslationKey)}</p>
+              </div>
+              <button type="button" class="sk-pill-btn primary" onclick={() => (activeTab = 'cascade')}>
+                <span>{t('dashboard.openFinding')}</span>
+              </button>
+            </div>
+          </section>
+        {/if}
+
         <!-- Section 1: Environment Status Strip -->
         <section class="sk-section">
           <div class="sk-section-head">
@@ -406,22 +602,24 @@
               <h2 class="sk-hero-title">{t('dashboard.heroTitle')}</h2>
               <p class="sk-hero-sub">{t('dashboard.heroSubtitle')}</p>
             </div>
-            <button
-              type="button"
-              class="sk-pill-btn primary"
-              onclick={() => (cascadeHint = !cascadeHint)}
-            >
-              <Icon name="play_arrow" size={18} />
-              <span>{t('dashboard.startCascade')}</span>
-            </button>
-          </div>
-
-          {#if cascadeHint}
-            <div class="sk-banner info">
-              <Icon name="timeline" size={18} />
-              <span>{t('dashboard.cascadeComingSoon')}</span>
+            <div class="sk-hero-controls">
+              <CustomSelect
+                options={runSourceOptions}
+                value={selectedRunSource}
+                ariaLabel={t('dashboard.runSourceLabel')}
+                onChange={(v) => (selectedRunSource = v as RunMode)}
+              />
+              <button
+                type="button"
+                class="sk-pill-btn primary"
+                disabled={cascadeBusy}
+                onclick={() => void triggerCascade(selectedRunSource, 'all')}
+              >
+                <Icon name="play_arrow" size={18} />
+                <span>{t('dashboard.startCascade')}</span>
+              </button>
             </div>
-          {/if}
+          </div>
 
           <div class="sk-subhead">{t('dashboard.quickPickTitle')}</div>
           <div class="sk-row-list">
@@ -429,7 +627,13 @@
               <button
                 type="button"
                 class="sk-list-row clickable"
-                onclick={() => (activeTab = pick.target)}
+                onclick={() => {
+                  if (pick.domain) {
+                    void triggerCascade('problem_picker', pick.domain);
+                  } else {
+                    activeTab = pick.targetTab;
+                  }
+                }}
               >
                 <span class="sk-row-icon">
                   <Icon name={pick.icon} size={20} />
@@ -443,13 +647,97 @@
             {/each}
           </div>
         </section>
-
-        <!-- Section 3: Phase 1 Risk Spikes -->
+      {:else if activeTab === 'cascade'}
         <section class="sk-section">
           <div class="sk-section-head">
             <div>
-              <h2 class="sk-section-title">{t('spike.sectionTitle')}</h2>
-              <p class="sk-meta-text">{t('spike.sectionSubtitle')}</p>
+              <h1 class="sk-section-title">{t('cascade.title')}</h1>
+              <p class="sk-meta-text">{t('cascade.subtitle')}</p>
+            </div>
+            <div class="sk-hero-controls">
+              <CustomSelect
+                options={runSourceOptions}
+                value={selectedRunSource}
+                ariaLabel={t('dashboard.runSourceLabel')}
+                onChange={(v) => (selectedRunSource = v as RunMode)}
+              />
+              <button
+                type="button"
+                class="sk-pill-btn primary"
+                disabled={cascadeBusy}
+                onclick={() => void triggerCascade(selectedRunSource, 'all')}
+              >
+                <Icon name="play_arrow" size={17} />
+                <span>{t('dashboard.startCascade')}</span>
+              </button>
+            </div>
+          </div>
+
+          {#if !activeRun}
+            <div class="sk-banner info">
+              <Icon name="timeline" size={18} />
+              <span>{t('cascade.noRunYet')}</span>
+            </div>
+          {:else}
+            <!-- Run Summary Strip -->
+            <div class="sk-env-pills">
+              <span class="sk-pill-chip warn">
+                {t('cascade.summary.confirmed')}: {activeRun.summary.confirmed}
+              </span>
+              <span class="sk-pill-chip ok">
+                {t('cascade.summary.rejected')}: {activeRun.summary.rejected}
+              </span>
+              <span class="sk-pill-chip">
+                {t('cascade.summary.indeterminate')}: {activeRun.summary.indeterminate}
+              </span>
+              <span class="sk-pill-chip">
+                {t('cascade.summary.skipped')}: {activeRun.summary.skippedPhases}
+              </span>
+              <button
+                type="button"
+                class="sk-link-btn"
+                onclick={() => (showAllProbes = !showAllProbes)}
+              >
+                {showAllProbes ? t('cascade.hideAllProbes') : t('cascade.showAllProbes')}
+              </button>
+            </div>
+
+            <!-- Vertical Phases 0-5 Timeline -->
+            <div class="sk-timeline" data-testid="cascade-timeline">
+              {#each activeRun.phases as phase, idx (phase.phase)}
+                <div class="sk-phase-node" data-testid={`phase-${idx}`}>
+                  <div class={['sk-phase-dot', phaseTone(phase.state)]}>{idx}</div>
+                  <div class="sk-phase-content">
+                    <div class="sk-phase-head">
+                      <span class="sk-phase-title">{t(phase.labelKey as TranslationKey)}</span>
+                      <span class={['sk-status-pill', phaseTone(phase.state)]}>
+                        {t(`cascade.state.${phase.state}` as TranslationKey)}
+                      </span>
+                    </div>
+
+                    {#if phase.skipReason}
+                      <div class="sk-skip-reason">{phase.skipReason}</div>
+                    {/if}
+
+                    {#each phase.results.filter((r) => showAllProbes || viewMode === 'advanced' || r.status === 'DS_CONFIRMED' || r.status === 'DS_INDETERMINATE') as res (res.probeId)}
+                      <FindingCard
+                        result={res}
+                        advanced={viewMode === 'advanced'}
+                        onRepairCompleted={() => void refreshAll()}
+                      />
+                    {/each}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </section>
+      {:else if activeTab === 'tools'}
+        <section class="sk-section">
+          <div class="sk-section-head">
+            <div>
+              <h1 class="sk-section-title">{t('tools.placeholderTitle')}</h1>
+              <p class="sk-meta-text">{t('tools.placeholderBody')}</p>
             </div>
             <button
               type="button"
@@ -464,7 +752,7 @@
 
           {#if spike}
             <div class="sk-row-list">
-              <!-- SQLite Spike Row -->
+              <!-- SQLite Status -->
               <div class="sk-list-row">
                 <span class="sk-row-icon">
                   <Icon name="folder_open" size={20} />
@@ -483,12 +771,10 @@
                 </span>
               </div>
 
-              <!-- Native Network Read Spike Row -->
+              <!-- Network Interfaces -->
               <div class="sk-list-row column">
                 <div class="sk-row-top">
-                  <span class="sk-row-icon">
-                    <Icon name="router" size={20} />
-                  </span>
+                  <span class="sk-row-icon"><Icon name="router" size={20} /></span>
                   <div class="sk-row-main">
                     <div class="sk-row-title">{t('spike.network.title')}</div>
                     <div class="sk-row-desc">
@@ -521,12 +807,10 @@
                 {/if}
               </div>
 
-              <!-- Windows Event Log Spike Row -->
+              <!-- Event Log -->
               <div class="sk-list-row column">
                 <div class="sk-row-top">
-                  <span class="sk-row-icon">
-                    <Icon name="history" size={20} />
-                  </span>
+                  <span class="sk-row-icon"><Icon name="history" size={20} /></span>
                   <div class="sk-row-main">
                     <div class="sk-row-title">{t('spike.eventLog.title')}</div>
                     <div class="sk-row-desc">
@@ -559,12 +843,10 @@
                 {/if}
               </div>
 
-              <!-- Guided UAC Spike Row (RR_ROLLBACK) -->
+              <!-- Windows Guided UAC Spike -->
               <div class="sk-list-row column">
                 <div class="sk-row-top">
-                  <span class="sk-row-icon">
-                    <Icon name="shield" size={20} />
-                  </span>
+                  <span class="sk-row-icon"><Icon name="shield" size={20} /></span>
                   <div class="sk-row-main">
                     <div class="sk-row-title">{t('spike.uac.title')}</div>
                     <div class="sk-row-desc">
@@ -624,12 +906,10 @@
                 {/if}
               </div>
 
-              <!-- Android Kotlin Bridge Spike Row -->
+              <!-- Android Bridge -->
               <div class="sk-list-row column">
                 <div class="sk-row-top">
-                  <span class="sk-row-icon">
-                    <Icon name="smartphone" size={20} />
-                  </span>
+                  <span class="sk-row-icon"><Icon name="smartphone" size={20} /></span>
                   <div class="sk-row-main">
                     <div class="sk-row-title">{t('spike.android.title')}</div>
                     <div class="sk-row-desc">{spike.androidBridgeNote}</div>
@@ -666,19 +946,23 @@
             </div>
           {/if}
         </section>
-      {:else if activeTab === 'cascade'}
-        <section class="sk-section">
-          <h1 class="sk-section-title">{t('cascade.placeholderTitle')}</h1>
-          <p class="sk-hero-sub">{t('cascade.placeholderBody')}</p>
-        </section>
-      {:else if activeTab === 'tools'}
-        <section class="sk-section">
-          <h1 class="sk-section-title">{t('tools.placeholderTitle')}</h1>
-          <p class="sk-hero-sub">{t('tools.placeholderBody')}</p>
-        </section>
       {:else if activeTab === 'log'}
+        <!-- Rollback Center -->
         <section class="sk-section">
           <h1 class="sk-section-title">{t('log.rollbackTitle')}</h1>
+          {#if rollbackNotice}
+            <div class="sk-banner ok">
+              <Icon name="check_circle" size={18} />
+              <span>{rollbackNotice.message} ({rollbackNotice.outcomeCode})</span>
+            </div>
+          {/if}
+          {#if rollbackErr}
+            <div class="sk-banner error">
+              <Icon name="error" size={18} />
+              <span>{rollbackErr}</span>
+            </div>
+          {/if}
+
           {#if !storage || storage.rollbackEntries.length === 0}
             <p class="sk-meta-text">{t('log.empty')}</p>
           {:else}
@@ -688,17 +972,128 @@
                   <span class="sk-row-icon"><Icon name="undo" size={18} /></span>
                   <div class="sk-row-main">
                     <div class="sk-row-title">{rb.actionId}</div>
-                    <div class="sk-row-desc">{formatTime(rb.createdAt)}</div>
+                    <div class="sk-row-desc">
+                      {formatTime(rb.createdAt)} · {rb.beforePayloadJson} -&gt; {rb.afterPayloadJson}
+                    </div>
                   </div>
-                  <span class={['sk-status-pill', { ok: rb.revertedAt !== null, primary: rb.revertedAt === null }]}>
-                    {rb.revertedAt ? t('log.reverted') : t('log.activeChange')}
-                  </span>
+                  {#if rb.revertedAt}
+                    <span class="sk-status-pill ok">{t('log.reverted')}</span>
+                  {:else}
+                    <button
+                      type="button"
+                      class="sk-pill-btn subtle"
+                      onclick={() => void handleRevertRollback(rb.id)}
+                    >
+                      <Icon name="undo" size={15} />
+                      <span>{t('log.revertBtn')}</span>
+                    </button>
+                  {/if}
                 </div>
               {/each}
             </div>
           {/if}
         </section>
 
+        <!-- Snapshot Diff -->
+        <section class="sk-section">
+          <h2 class="sk-section-title">{t('log.diffTitle')}</h2>
+          {#if runSelectOptions.length < 2}
+            <p class="sk-meta-text">{t('log.diffNeedTwo')}</p>
+          {:else}
+            <div class="sk-hero-controls">
+              <CustomSelect
+                options={runSelectOptions}
+                value={diffOlderId || runSelectOptions[1].value}
+                ariaLabel={t('log.diffOlder')}
+                onChange={(v) => (diffOlderId = v)}
+              />
+              <CustomSelect
+                options={runSelectOptions}
+                value={diffNewerId || runSelectOptions[0].value}
+                ariaLabel={t('log.diffNewer')}
+                onChange={(v) => (diffNewerId = v)}
+              />
+              <button
+                type="button"
+                class="sk-pill-btn primary"
+                onclick={() => void runDiffComparison()}
+              >
+                <Icon name="timeline" size={16} />
+                <span>{t('log.diffCompare')}</span>
+              </button>
+            </div>
+
+            {#if activeDiff}
+              <div class="sk-diff-grid" data-testid="snapshot-diff-panel">
+                <div class="sk-diff-col">
+                  <div class="sk-subhead">{t('log.diffNew')} ({activeDiff.newFindings.length})</div>
+                  {#each activeDiff.newFindings as item (item.probeId)}
+                    <div class="sk-banner error">
+                      <span>{t(item.titleKey as TranslationKey)} ({item.currentStatus})</span>
+                    </div>
+                  {/each}
+                </div>
+                <div class="sk-diff-col">
+                  <div class="sk-subhead">{t('log.diffResolved')} ({activeDiff.resolvedFindings.length})</div>
+                  {#each activeDiff.resolvedFindings as item (item.probeId)}
+                    <div class="sk-banner ok">
+                      <span>{t(item.titleKey as TranslationKey)}</span>
+                    </div>
+                  {/each}
+                </div>
+                <div class="sk-diff-col">
+                  <div class="sk-subhead">{t('log.diffUnchanged')} ({activeDiff.unchangedFindings.length})</div>
+                  {#each activeDiff.unchangedFindings as item (item.probeId)}
+                    <div class="sk-banner info">
+                      <span>{t(item.titleKey as TranslationKey)}</span>
+                    </div>
+                  {/each}
+                </div>
+                <div class="sk-diff-col">
+                  <div class="sk-subhead">{t('log.diffTrends')} ({activeDiff.worseningTrends.length})</div>
+                  {#each activeDiff.worseningTrends as trend (trend.probeId + trend.evidenceKey)}
+                    <div class="sk-banner error">
+                      <span>
+                        {trend.label}: {trend.previousValue} -&gt; {trend.currentValue} (+{trend.delta})
+                      </span>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          {/if}
+        </section>
+
+        <!-- Run History -->
+        <section class="sk-section">
+          <h2 class="sk-section-title">{t('log.runsTitle')}</h2>
+          {#if !storage || storage.runs.length === 0}
+            <p class="sk-meta-text">{t('log.empty')}</p>
+          {:else}
+            <div class="sk-row-list">
+              {#each storage.runs as run (run.id)}
+                <div class="sk-list-row">
+                  <span class="sk-row-icon"><Icon name="timeline" size={18} /></span>
+                  <div class="sk-row-main">
+                    <div class="sk-row-title">{run.mode} ({run.targetDomain})</div>
+                    <div class="sk-row-desc">
+                      {formatTime(run.createdAt)} · {run.confirmedCount} findings · {run.skippedPhases} skipped phases
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="sk-link-btn"
+                    onclick={() => void openStoredRun(run.id)}
+                  >
+                    {t('log.loadRun')}
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <!-- Audit Log -->
         <section class="sk-section">
           <h2 class="sk-section-title">{t('log.auditTitle')}</h2>
           {#if !storage || storage.auditLog.length === 0}
@@ -717,27 +1112,6 @@
                   <span class={['sk-status-pill', { ok: item.verificationPassed === true, warn: item.verificationPassed !== true }]}>
                     {item.outcome}
                   </span>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </section>
-
-        <section class="sk-section">
-          <h2 class="sk-section-title">{t('log.snapshotsTitle')}</h2>
-          {#if !storage || storage.snapshots.length === 0}
-            <p class="sk-meta-text">{t('log.empty')}</p>
-          {:else}
-            <div class="sk-row-list">
-              {#each storage.snapshots as snap (snap.id)}
-                <div class="sk-list-row">
-                  <span class="sk-row-icon"><Icon name="history" size={18} /></span>
-                  <div class="sk-row-main">
-                    <div class="sk-row-title">{snap.osName} {snap.osVersion}</div>
-                    <div class="sk-row-desc">
-                      {snap.privilegeLevel} · {snap.powerSource} · {formatTime(snap.createdAt)}
-                    </div>
-                  </div>
                 </div>
               {/each}
             </div>
@@ -871,8 +1245,7 @@
     background-color: var(--surface-panel);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
-    transition: border-color var(--motion-fast) var(--ease-out),
-      box-shadow var(--motion-fast) var(--ease-out);
+    transition: border-color var(--motion-fast) var(--ease-out);
   }
 
   .sk-search-pill:focus-within {
@@ -1011,7 +1384,7 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--text-secondary);
-    margin-top: 6px;
+    margin-top: 4px;
   }
 
   .sk-meta-text {
@@ -1024,6 +1397,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
+    align-items: center;
   }
 
   .sk-pill-chip {
@@ -1063,6 +1437,13 @@
     flex-wrap: wrap;
   }
 
+  .sk-hero-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
   .sk-hero-title {
     margin: 0;
     font-size: 20px;
@@ -1075,6 +1456,101 @@
     font-size: 13.5px;
     color: var(--text-secondary);
     max-width: 680px;
+  }
+
+  /* Vertical Cascade Timeline */
+  .sk-timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin-top: 6px;
+  }
+
+  .sk-phase-node {
+    display: flex;
+    gap: 14px;
+    align-items: flex-start;
+  }
+
+  .sk-phase-dot {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12.5px;
+    font-weight: 700;
+    background-color: var(--surface-subtle);
+    color: var(--text-secondary);
+  }
+
+  .sk-phase-dot.ok {
+    background-color: var(--status-ok-bg);
+    color: var(--status-ok-ink);
+  }
+
+  .sk-phase-dot.warn {
+    background-color: var(--status-warn-bg);
+    color: var(--status-warn-ink);
+  }
+
+  .sk-phase-dot.err {
+    background-color: var(--status-err-bg);
+    color: var(--status-err-ink);
+  }
+
+  .sk-phase-dot.primary {
+    background-color: var(--accent-primary-soft);
+    color: var(--accent-primary-ink);
+  }
+
+  .sk-phase-content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .sk-phase-node:last-child .sk-phase-content {
+    border-bottom: none;
+    padding-bottom: 0;
+  }
+
+  .sk-phase-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .sk-phase-title {
+    font-size: 14.5px;
+    font-weight: 600;
+  }
+
+  .sk-skip-reason {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    font-style: italic;
+  }
+
+  /* Diff Grid */
+  .sk-diff-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+
+  .sk-diff-col {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
 
   /* Pill Buttons */
@@ -1131,7 +1607,7 @@
     background-color: var(--accent-primary-soft);
   }
 
-  /* Clean Rows inside Panel (No cards-on-cards) */
+  /* Clean Rows inside Panel */
   .sk-row-list {
     display: flex;
     flex-direction: column;
@@ -1183,7 +1659,7 @@
 
   .sk-row-main {
     flex: 1;
-    min-width: 180px;
+    min-width: 160px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -1313,7 +1789,7 @@
     gap: 8px;
   }
 
-  /* Mobile Bottom Navigation (hidden on desktop) */
+  /* Mobile Bottom Navigation */
   .sk-bottom-nav {
     display: none;
   }

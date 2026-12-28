@@ -1,6 +1,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub mod cascade;
+pub mod catalog;
+pub mod diff;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformKind {
@@ -64,7 +68,7 @@ pub enum RepairRisk {
     NoRollback,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CascadePhase {
     Phase0Context,
@@ -73,6 +77,78 @@ pub enum CascadePhase {
     Phase3Connectivity,
     Phase4NameTimeTrust,
     Phase5SubsystemsHardware,
+}
+
+impl CascadePhase {
+    pub const ALL: [CascadePhase; 6] = [
+        CascadePhase::Phase0Context,
+        CascadePhase::Phase1PhysicalLink,
+        CascadePhase::Phase2IpRoutingVpnProxy,
+        CascadePhase::Phase3Connectivity,
+        CascadePhase::Phase4NameTimeTrust,
+        CascadePhase::Phase5SubsystemsHardware,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            CascadePhase::Phase0Context => 0,
+            CascadePhase::Phase1PhysicalLink => 1,
+            CascadePhase::Phase2IpRoutingVpnProxy => 2,
+            CascadePhase::Phase3Connectivity => 3,
+            CascadePhase::Phase4NameTimeTrust => 4,
+            CascadePhase::Phase5SubsystemsHardware => 5,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            CascadePhase::Phase0Context => "cascade.phase.0",
+            CascadePhase::Phase1PhysicalLink => "cascade.phase.1",
+            CascadePhase::Phase2IpRoutingVpnProxy => "cascade.phase.2",
+            CascadePhase::Phase3Connectivity => "cascade.phase.3",
+            CascadePhase::Phase4NameTimeTrust => "cascade.phase.4",
+            CascadePhase::Phase5SubsystemsHardware => "cascade.phase.5",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrequencyTier {
+    VeryCommon,
+    Common,
+    Occasional,
+    Rare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProblemDomain {
+    All,
+    Network,
+    Printer,
+    PerformanceDisk,
+    AudioBluetooth,
+    VpnProxyAuth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseState {
+    Pending,
+    Running,
+    Passed,
+    Warning,
+    RootCause,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingSeverity {
+    Info,
+    Warning,
+    Critical,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +165,15 @@ pub struct PlatformLimitNotice {
     pub code: String,
     pub title_key: String,
     pub detail_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRebootDetails {
+    pub supported: bool,
+    pub pending: bool,
+    pub sources_triggered: Vec<String>,
+    pub checked_sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,18 +220,105 @@ pub struct SystemEventEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SpikeVerificationSummary {
-    pub sqlite_ok: bool,
-    pub sqlite_path: String,
-    pub sqlite_snapshot_count: u64,
-    pub network_read_ok: bool,
-    pub network_adapter_count: usize,
-    pub network_read_note: String,
-    pub event_log_read_ok: bool,
-    pub event_log_count: usize,
-    pub event_log_note: String,
-    pub uac_demo_state: String,
-    pub android_bridge_status: String,
+pub struct EvidenceItem {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+    /// Optional numeric metric used by Snapshot Diff to detect worsening trends across runs.
+    pub numeric_metric: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairDescriptor {
+    pub action_id: String,
+    pub risk: RepairRisk,
+    pub title_key: String,
+    pub description_key: String,
+    pub affects_managed_policy: bool,
+    pub requires_uac: bool,
+    pub before_preview: String,
+    pub after_preview: String,
+    pub android_panel: Option<String>,
+    pub navigation_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogEntry {
+    pub id: String,
+    pub phase: CascadePhase,
+    pub domain: ProblemDomain,
+    pub frequency: FrequencyTier,
+    pub title_key: String,
+    pub cause_key: String,
+    pub remediation_key: String,
+    pub supported_platforms: Vec<PlatformKind>,
+    pub prerequisites: Vec<String>,
+    pub blocks_downstream_on_confirm: bool,
+    pub repair: Option<RepairDescriptor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeResult {
+    pub probe_id: String,
+    pub phase: CascadePhase,
+    pub domain: ProblemDomain,
+    pub frequency: FrequencyTier,
+    pub status: DiagnosisStatus,
+    pub severity: FindingSeverity,
+    pub title_key: String,
+    pub cause_key: String,
+    pub remediation_key: String,
+    pub indeterminate_reason: Option<String>,
+    pub evidence: Vec<EvidenceItem>,
+    pub repair: Option<RepairDescriptor>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseExecution {
+    pub phase: CascadePhase,
+    pub label_key: String,
+    pub state: PhaseState,
+    pub skip_reason: Option<String>,
+    pub results: Vec<ProbeResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    FullCascade,
+    ProblemPicker,
+    DemoShortCircuit,
+    DemoHealthy,
+    DemoWorseningTrend,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummaryCounts {
+    pub confirmed: usize,
+    pub rejected: usize,
+    pub indeterminate: usize,
+    pub passthrough: usize,
+    pub skipped_phases: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CascadeRun {
+    pub id: String,
+    pub started_at: DateTime<Utc>,
+    pub completed_at: DateTime<Utc>,
+    pub mode: RunMode,
+    pub target_domain: ProblemDomain,
+    pub environment: EnvironmentContext,
+    pub phases: Vec<PhaseExecution>,
+    pub root_cause_probe_id: Option<String>,
+    pub summary: RunSummaryCounts,
 }
 
 #[cfg(test)]
@@ -162,6 +334,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&DiagnosisStatus::Indeterminate).unwrap(),
             "\"DS_INDETERMINATE\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DiagnosisStatus::Passthrough).unwrap(),
+            "\"DS_PASSTHROUGH\""
         );
     }
 

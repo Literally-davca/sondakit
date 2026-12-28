@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use sondakit_core::{EnvironmentContext, RepairRisk, StorageMode};
+use sondakit_core::diff::{diff_cascade_runs, RunDiff};
+use sondakit_core::{CascadeRun, EnvironmentContext, ProblemDomain, RepairRisk, RunMode, StorageMode};
 use sondakit_safety::{AuditRecord, RollbackEntry};
 use thiserror::Error;
 use uuid::Uuid;
@@ -30,6 +31,18 @@ pub struct StoredSnapshotSummary {
     pub os_version: String,
     pub privilege_level: String,
     pub power_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredRunSummary {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub mode: RunMode,
+    pub target_domain: ProblemDomain,
+    pub root_cause_probe_id: Option<String>,
+    pub confirmed_count: usize,
+    pub skipped_phases: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +151,14 @@ impl LocalStore {
                 after_payload_json TEXT NOT NULL,
                 reverted_at TEXT
             );
-            INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '1');
+            CREATE TABLE IF NOT EXISTS diagnostic_runs (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                root_cause_probe_id TEXT,
+                payload_json TEXT NOT NULL
+            );
+            INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2');
             ",
         )?;
         Ok(())
@@ -358,6 +378,116 @@ impl LocalStore {
         }
         Ok(list)
     }
+
+    pub fn get_rollback_entry(&self, id: &str) -> Result<Option<RollbackEntry>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, created_at, action_id, title_key, before_payload_json, after_payload_json, reverted_at
+                 FROM rollback_records WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        Ok(row.map(
+            |(id, created_raw, action_id, title_key, before_json, after_json, reverted_raw)| {
+                let created_at = DateTime::parse_from_rfc3339(&created_raw)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                let reverted_at = reverted_raw.and_then(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc))
+                });
+                RollbackEntry {
+                    id,
+                    created_at,
+                    action_id,
+                    title_key,
+                    before_payload_json: before_json,
+                    after_payload_json: after_json,
+                    reverted_at,
+                }
+            },
+        ))
+    }
+
+    pub fn save_cascade_run(&self, run: &CascadeRun) -> Result<(), StorageError> {
+        let mode_json = serde_json::to_string(&run.mode)?;
+        let payload_json = serde_json::to_string(run)?;
+        self.conn.execute(
+            "INSERT INTO diagnostic_runs (id, created_at, mode, root_cause_probe_id, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                run.id,
+                run.completed_at.to_rfc3339(),
+                mode_json,
+                run.root_cause_probe_id,
+                payload_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cascade_run(&self, id: &str) -> Result<Option<CascadeRun>, StorageError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM diagnostic_runs WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_cascade_runs(&self, limit: usize) -> Result<Vec<StoredRunSummary>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM diagnostic_runs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let run: CascadeRun = serde_json::from_str(&row?)?;
+            out.push(StoredRunSummary {
+                id: run.id,
+                created_at: run.completed_at,
+                mode: run.mode,
+                target_domain: run.target_domain,
+                root_cause_probe_id: run.root_cause_probe_id,
+                confirmed_count: run.summary.confirmed,
+                skipped_phases: run.summary.skipped_phases,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn diff_stored_runs(
+        &self,
+        older_id: &str,
+        newer_id: &str,
+    ) -> Result<Option<RunDiff>, StorageError> {
+        let older = self.get_cascade_run(older_id)?;
+        let newer = self.get_cascade_run(newer_id)?;
+        Ok(match (older, newer) {
+            (Some(o), Some(n)) => Some(diff_cascade_runs(&o, &n)),
+            _ => None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -435,5 +565,54 @@ mod tests {
         let listed = store.list_rollback_entries().unwrap();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].reverted_at.is_some());
+        assert!(store.get_rollback_entry(&rb.id).unwrap().is_some());
+
+        // Save two diagnostic runs and verify SQLite-backed diff
+        use sondakit_core::cascade::{CascadeEngine, ProbeExecutor};
+        use sondakit_core::catalog::default_catalog;
+        use sondakit_core::{CatalogEntry, DiagnosisStatus, EvidenceItem, FindingSeverity, ProbeResult};
+
+        struct OneExec(bool);
+        impl ProbeExecutor for OneExec {
+            fn execute(&self, entry: &CatalogEntry, _e: &EnvironmentContext) -> ProbeResult {
+                let confirmed = self.0 && entry.id == "phase1.link.interface_state";
+                ProbeResult {
+                    probe_id: entry.id.clone(),
+                    phase: entry.phase,
+                    domain: entry.domain,
+                    frequency: entry.frequency,
+                    status: if confirmed {
+                        DiagnosisStatus::Confirmed
+                    } else {
+                        DiagnosisStatus::Rejected
+                    },
+                    severity: FindingSeverity::Warning,
+                    title_key: entry.title_key.clone(),
+                    cause_key: entry.cause_key.clone(),
+                    remediation_key: entry.remediation_key.clone(),
+                    indeterminate_reason: None,
+                    evidence: vec![EvidenceItem {
+                        key: "errors".into(),
+                        label: "Errors".into(),
+                        value: if self.0 { "10".into() } else { "0".into() },
+                        numeric_metric: Some(if self.0 { 10.0 } else { 0.0 }),
+                    }],
+                    repair: None,
+                    duration_ms: 1,
+                }
+            }
+        }
+
+        let engine = CascadeEngine::new(default_catalog());
+        let run1 = engine.run(RunMode::DemoHealthy, ProblemDomain::All, env.clone(), &OneExec(false));
+        let run2 = engine.run(RunMode::DemoShortCircuit, ProblemDomain::All, env, &OneExec(true));
+        store.save_cascade_run(&run1).unwrap();
+        store.save_cascade_run(&run2).unwrap();
+
+        let runs = store.list_cascade_runs(10).unwrap();
+        assert_eq!(runs.len(), 2);
+        let diff = store.diff_stored_runs(&run1.id, &run2.id).unwrap().unwrap();
+        assert_eq!(diff.new_findings.len(), 1);
+        assert_eq!(diff.new_findings[0].probe_id, "phase1.link.interface_state");
     }
 }

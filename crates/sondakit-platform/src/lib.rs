@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sondakit_core::{
-    EnvironmentContext, NetworkAdapterSummary, PlatformKind, StorageMode, SystemEventEntry,
+    EnvironmentContext, NetworkAdapterSummary, PendingRebootDetails, PlatformKind, StorageMode,
+    SystemEventEntry,
 };
 use thiserror::Error;
 
@@ -65,6 +66,10 @@ pub trait PlatformAdapter: Send + Sync {
     fn read_uac_spike_status(&self) -> Result<UacSpikeStatus, PlatformError>;
 
     fn execute_uac_spike(&self, action: &str) -> Result<UacSpikeOutcome, PlatformError>;
+
+    fn read_pending_reboot(&self) -> Result<PendingRebootDetails, PlatformError>;
+
+    fn open_os_settings(&self, target: &str) -> Result<String, PlatformError>;
 }
 
 pub fn create_platform_adapter() -> Box<dyn PlatformAdapter> {

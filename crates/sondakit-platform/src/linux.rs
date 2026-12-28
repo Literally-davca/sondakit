@@ -1,4 +1,7 @@
-use sondakit_core::{EnvironmentContext, NetworkAdapterSummary, PlatformKind, StorageMode, SystemEventEntry};
+use sondakit_core::{
+    EnvironmentContext, NetworkAdapterSummary, PendingRebootDetails, PlatformKind, StorageMode,
+    SystemEventEntry,
+};
 
 use crate::{PlatformAdapter, PlatformError, UacSpikeOutcome, UacSpikeStatus};
 
@@ -50,6 +53,20 @@ impl PlatformAdapter for LinuxStubAdapter {
         Err(PlatformError::Unsupported {
             platform: PlatformKind::Linux,
             feature: "uac_elevation",
+        })
+    }
+
+    fn read_pending_reboot(&self) -> Result<PendingRebootDetails, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Linux,
+            feature: "pending_reboot_inspection",
+        })
+    }
+
+    fn open_os_settings(&self, _target: &str) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Linux,
+            feature: "os_settings_navigation",
         })
     }
 }

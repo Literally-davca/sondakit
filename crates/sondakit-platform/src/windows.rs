@@ -7,8 +7,8 @@ use std::path::Path;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sondakit_core::{
-    EnvironmentContext, ManagementMode, NetworkAdapterSummary, PlatformKind, PlatformLimitNotice,
-    PowerSource, PowerStatus, PrivilegeLevel, StorageMode, SystemEventEntry,
+    EnvironmentContext, ManagementMode, NetworkAdapterSummary, PendingRebootDetails, PlatformKind,
+    PlatformLimitNotice, PowerSource, PowerStatus, PrivilegeLevel, StorageMode, SystemEventEntry,
 };
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -35,13 +35,14 @@ use windows::Win32::System::EventLog::{
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
 };
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 use crate::{PlatformAdapter, PlatformError, UacSpikeOutcome, UacSpikeStatus};
 
@@ -175,6 +176,182 @@ impl PlatformAdapter for WindowsAdapter {
             verified_by_non_admin_read: verified,
             message: helper_res.message,
         })
+    }
+
+    fn read_pending_reboot(&self) -> Result<PendingRebootDetails, PlatformError> {
+        Ok(check_windows_pending_reboot_5_sources())
+    }
+
+    fn open_os_settings(&self, target: &str) -> Result<String, PlatformError> {
+        let uri = match target {
+            "internet" | "network" => "ms-settings:network-status",
+            "wifi" => "ms-settings:network-wifi",
+            "print" => "ms-settings:printers",
+            "volume" | "audio" => "ms-settings:sound",
+            "windowsupdate" | "restart" => "ms-settings:windowsupdate",
+            _ => "ms-settings:network-status",
+        };
+        let uri_w = to_wide_null(OsStr::new(uri));
+        let verb_w = to_wide_null(OsStr::new("open"));
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: PCWSTR(verb_w.as_ptr()),
+            lpFile: PCWSTR(uri_w.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe {
+            ShellExecuteExW(&mut sei).map_err(|e| {
+                PlatformError::Native(format!("failed to open Windows Settings ({uri}): {e}"))
+            })?;
+        }
+        Ok(uri.to_string())
+    }
+}
+
+/// Checks all 5 Windows Pending Reboot sources without admin rights, distinguishing
+/// subkey existence vs non-empty REG_MULTI_SZ values.
+pub fn check_windows_pending_reboot_5_sources() -> PendingRebootDetails {
+    let checked_sources = vec![
+        "CBS\\RebootPending (subkey)".to_string(),
+        "WindowsUpdate\\Auto Update\\RebootRequired (subkey)".to_string(),
+        "Session Manager\\PendingFileRenameOperations (non-empty REG_MULTI_SZ)".to_string(),
+        "ComputerName\\ActiveComputerName vs ComputerName".to_string(),
+        "Updates\\UpdateExeVolatile (non-zero DWORD)".to_string(),
+    ];
+    let mut triggered = Vec::new();
+
+    if hklm_subkey_exists(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending",
+    ) {
+        triggered.push("CBS RebootPending".to_string());
+    }
+    if hklm_subkey_exists(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired",
+    ) {
+        triggered.push("Windows Update RebootRequired".to_string());
+    }
+    if let Some(entries) = read_hklm_multi_sz(
+        "SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+        "PendingFileRenameOperations",
+    ) {
+        if has_non_empty_multi_sz(&entries) {
+            triggered.push(format!(
+                "PendingFileRenameOperations ({} entries)",
+                entries.len()
+            ));
+        }
+    }
+    let active_name = read_hklm_string(
+        "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName",
+        "ComputerName",
+    );
+    let pending_name = read_hklm_string(
+        "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+        "ComputerName",
+    );
+    if let (Some(a), Some(p)) = (active_name, pending_name) {
+        if !a.eq_ignore_ascii_case(&p) {
+            triggered.push("PendingComputerRename".to_string());
+        }
+    }
+    if let Some(volatile) = read_hklm_dword("SOFTWARE\\Microsoft\\Updates", "UpdateExeVolatile") {
+        if volatile != 0 {
+            triggered.push(format!("UpdateExeVolatile ({volatile})"));
+        }
+    }
+
+    PendingRebootDetails {
+        supported: true,
+        pending: !triggered.is_empty(),
+        sources_triggered: triggered,
+        checked_sources,
+    }
+}
+
+pub fn has_non_empty_multi_sz(entries: &[String]) -> bool {
+    entries.iter().any(|s| !s.trim().is_empty())
+}
+
+fn hklm_subkey_exists(subkey: &str) -> bool {
+    let subkey_w = to_wide_null(OsStr::new(subkey));
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        );
+        if status == ERROR_SUCCESS {
+            let _ = RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn read_hklm_multi_sz(subkey: &str, value_name: &str) -> Option<Vec<String>> {
+    let subkey_w = to_wide_null(OsStr::new(subkey));
+    let val_w = to_wide_null(OsStr::new(value_name));
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+
+        let mut data_type = REG_MULTI_SZ;
+        let mut byte_len: u32 = 0;
+        if RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut data_type),
+            None,
+            Some(&mut byte_len),
+        ) != ERROR_SUCCESS
+            || byte_len == 0
+            || data_type != REG_MULTI_SZ
+        {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+
+        let mut buf = vec![0u8; byte_len as usize];
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut data_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        ) == ERROR_SUCCESS;
+        let _ = RegCloseKey(hkey);
+        if !ok {
+            return None;
+        }
+
+        let u16s: Vec<u16> = buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let entries = u16s
+            .split(|&w| w == 0)
+            .filter(|slice| !slice.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        Some(entries)
     }
 }
 
@@ -861,15 +1038,26 @@ mod tests {
             .expect("non-admin HKLM spike read should succeed");
         assert!(uac.supported);
 
+        let reboot = adapter
+            .read_pending_reboot()
+            .expect("non-admin 5-source pending reboot check should succeed");
+        assert!(reboot.supported);
+        assert_eq!(reboot.checked_sources.len(), 5);
+        assert!(!has_non_empty_multi_sz(&[]));
+        assert!(!has_non_empty_multi_sz(&["".to_string(), "   ".to_string()]));
+        assert!(has_non_empty_multi_sz(&["\\??\\C:\\temp\\old.dll".to_string()]));
+
         println!(
-            "LIVE WIN32 SPIKE OK: os={} {}, priv={:?}, power={:?}, adapters={}, events={}, uac_state={}",
+            "LIVE WIN32 SPIKE OK: os={} {}, priv={:?}, power={:?}, adapters={}, events={}, uac_state={}, pending_reboot={} ({:?})",
             env.os_name,
             env.os_version,
             env.privilege_level,
             env.power.source,
             adapters.len(),
             events.len(),
-            uac.current_state
+            uac.current_state,
+            reboot.pending,
+            reboot.sources_triggered
         );
     }
 }

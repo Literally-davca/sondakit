@@ -9,3 +9,4 @@ sondakit-core = { path = "../sondakit-core" }
 serde.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
