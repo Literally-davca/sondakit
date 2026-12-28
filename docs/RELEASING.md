@@ -9,7 +9,18 @@ workflow refuses to build when they differ:
 - `apps/app/src-tauri/tauri.conf.json`
 - `apps/app/package.json` and `apps/app/package-lock.json`
 
-## Cut a release
+## Automatic releases on push to main
+
+Every push to `main` runs the **Sondakit Release** workflow and publishes a
+versioned GitHub Release with all platform files. The version is
+`MAJOR.MINOR` from `Cargo.toml` with the patch number taken from the workflow
+run number (`0.1.0` in the tree produces `v0.1.1`, `v0.1.2`, ...), stamped
+into the build, so tags never collide. To start a new series, bump the tree
+version with `scripts/set-version.sh X.Y.0` and push. Add `[skip release]`
+to a commit message to push without releasing. Re-running a release run is
+safe: the existing tag at the same commit is reused and assets are replaced.
+
+## Cut a release manually
 
 ```bash
 scripts/set-version.sh 0.2.0

@@ -1,13 +1,17 @@
 name: Sondakit Release
 
-# How to release:
-#   1. Bump the version everywhere: scripts/set-version.sh X.Y.Z
-#   2. Commit, then either push a tag  git tag vX.Y.Z && git push origin vX.Y.Z
-#      or run this workflow manually with the version as input (it creates the tag).
-# The tag/input version must match Cargo.toml, tauri.conf.json and package.json.
+# Automatic releases: every push to main builds all platforms and publishes
+# a versioned GitHub Release. The version is MAJOR.MINOR from Cargo.toml with
+# the patch number taken from the workflow run number (0.1.0 in the tree ->
+# v0.1.1, v0.1.2, ...), so tags never collide and always increase. Bump
+# MAJOR/MINOR in the tree with scripts/set-version.sh X.Y.0 to start a new
+# series. Manual releases still work: push a tag vX.Y.Z matching the tree,
+# or run this workflow manually with a version. Add [skip release] to a
+# commit message to push to main without releasing.
 
 on:
   push:
+    branches: [main]
     tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
@@ -31,6 +35,7 @@ concurrency:
 jobs:
   prepare:
     name: Resolve and verify version
+    if: github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[skip release]')
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -47,8 +52,13 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          AUTO=0
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             VERSION="$INPUT_VERSION"
+          elif [ "${{ github.ref_type }}" = "branch" ]; then
+            BASE=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([0-9]+\.[0-9]+)\..*/\1/')
+            VERSION="${BASE}.${{ github.run_number }}"
+            AUTO=1
           else
             VERSION="${GITHUB_REF_NAME#v}"
           fi
@@ -61,7 +71,7 @@ jobs:
           PKG_VERSION=$(python3 -c "import json;print(json.load(open('apps/app/package.json'))['version'])")
           echo "tag/input=$VERSION cargo=$CARGO_VERSION tauri=$TAURI_VERSION package=$PKG_VERSION"
           for v in "$CARGO_VERSION" "$TAURI_VERSION" "$PKG_VERSION"; do
-            if [ "$v" != "$VERSION" ]; then
+            if [ "$AUTO" = "0" ] && [ "$v" != "$VERSION" ]; then
               echo "::error::Version mismatch: releasing $VERSION but source tree has $v. Run scripts/set-version.sh $VERSION, commit, then tag again."
               exit 1
             fi
@@ -69,14 +79,18 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Create and push tag (manual runs only)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Create and push tag (main pushes and manual runs)
+        if: github.ref_type == 'branch'
         shell: bash
         run: |
           set -euo pipefail
           TAG="${{ steps.version.outputs.tag }}"
           if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "::error::Tag $TAG already exists. Bump the version first."
+            if [ "$(git rev-list -n 1 "$TAG")" = "$(git rev-parse HEAD)" ]; then
+              echo "Tag $TAG already exists at HEAD (re-run), continuing."
+              exit 0
+            fi
+            echo "::error::Tag $TAG already exists at a different commit. Bump the version first."
             exit 1
           fi
           git config user.name "github-actions[bot]"
@@ -88,8 +102,13 @@ jobs:
     name: Rust & Frontend Tests
     runs-on: windows-latest
     needs: prepare
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Stamp release version into the tree
+        shell: bash
+        run: bash scripts/set-version.sh "$VERSION"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -117,6 +136,9 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Stamp release version into the tree
+        shell: bash
+        run: bash scripts/set-version.sh "$VERSION"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -163,6 +185,9 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Stamp release version into the tree
+        shell: bash
+        run: bash scripts/set-version.sh "$VERSION"
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
@@ -208,6 +233,9 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Stamp release version into the tree
+        shell: bash
+        run: bash scripts/set-version.sh "$VERSION"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
