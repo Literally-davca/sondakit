@@ -16,8 +16,16 @@ pub struct AndroidEnvironmentSnapshot {
     pub battery_percent: Option<u8>,
     pub charging: Option<bool>,
     pub power_source: String,
+    #[serde(default)]
+    pub battery_health: Option<String>,
+    #[serde(default)]
+    pub storage_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub storage_free_bytes: Option<u64>,
     pub is_work_or_mdm_managed: bool,
     pub active_transport: String,
+    #[serde(default)]
+    pub is_vpn_active: bool,
     pub is_validated: bool,
     pub is_metered: bool,
     pub has_captive_portal: bool,
@@ -25,9 +33,39 @@ pub struct AndroidEnvironmentSnapshot {
     pub dns_servers: Vec<String>,
     pub private_dns_active: bool,
     pub private_dns_server: Option<String>,
+    #[serde(default)]
+    pub http_proxy: Option<String>,
     pub link_addresses: Vec<String>,
     pub mtu: Option<u32>,
+    #[serde(default)]
+    pub wifi_ssid: Option<String>,
+    #[serde(default)]
+    pub wifi_rssi_dbm: Option<i32>,
+    #[serde(default)]
+    pub wifi_link_speed_mbps: Option<u32>,
+    #[serde(default)]
+    pub wifi_strongest_neighbor_dbm: Option<i32>,
+    #[serde(default)]
+    pub wifi_scan_budget_remaining: u8,
+    #[serde(default)]
+    pub nearby_wifi_granted: bool,
+    #[serde(default)]
+    pub local_network_granted: bool,
     pub foreground_service_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub permission: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionResponse {
+    pub granted: bool,
+    pub requested: bool,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +113,30 @@ impl<R: Runtime> SondakitAndroid<R> {
         #[cfg(not(target_os = "android"))]
         {
             Err("Android native bridge is only available on Android".to_string())
+        }
+    }
+
+    pub fn request_diagnostic_permission(
+        &self,
+        permission: String,
+    ) -> Result<PermissionResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.0
+                .run_mobile_plugin(
+                    "requestDiagnosticPermission",
+                    PermissionRequest { permission },
+                )
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = permission;
+            Ok(PermissionResponse {
+                granted: false,
+                requested: false,
+                note: "Android runtime permissions apply only on Android devices.".to_string(),
+            })
         }
     }
 

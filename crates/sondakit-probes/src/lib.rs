@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sondakit_core::{CascadePhase, DiagnosisStatus, PlatformKind, RepairRisk};
 
+pub mod android_net;
 pub mod captive;
 pub mod dns;
 pub mod dual_stack;

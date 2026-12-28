@@ -17,6 +17,10 @@ use sondakit_platform::{
     create_platform_adapter, PlatformAdapter, UacSpikeOutcome, UacSpikeStatus,
     WindowsNetworkSnapshot,
 };
+use sondakit_probes::android_net::{
+    evaluate_android_captive, evaluate_android_private_dns, evaluate_android_vpn,
+    AndroidCaptiveInput, AndroidPrivateDnsInput, AndroidVpnInput,
+};
 use sondakit_probes::captive::{run_live_ncsi_probe, CaptivePortalResult};
 use sondakit_probes::dns::{
     evaluate_dns_comparison, query_dns_udp, DnsComparisonResult, DNS_TYPE_A, DNS_TYPE_HTTPS,
@@ -26,7 +30,7 @@ use sondakit_probes::dual_stack::{
 };
 use sondakit_probes::filters::{
     evaluate_eee_duplex, evaluate_proxy_desync, evaluate_tcp_sockets, evaluate_vpn_kill_switch,
-    evaluate_wifi_sticky,
+    evaluate_wifi_sticky, WifiStickyInput,
 };
 use sondakit_probes::ntp::{run_live_sntp_probe, ClockSkewResult, ClockSkewSeverity};
 use sondakit_probes::pmtud::{binary_search_path_mtu, PmtudResult};
@@ -39,8 +43,8 @@ use sondakit_storage::{
 };
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_sondakit_android::{
-    AndroidEnvironmentSnapshot, ForegroundServiceResponse, SettingsPanelResponse,
-    SondakitAndroidExt,
+    AndroidEnvironmentSnapshot, ForegroundServiceResponse, PermissionResponse,
+    SettingsPanelResponse, SondakitAndroidExt,
 };
 use uuid::Uuid;
 
@@ -398,11 +402,37 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                         key: "android_transport".into(),
                         label: "ConnectivityManager transport".into(),
                         value: format!(
-                            "{} (validated={}, captivePortal={})",
-                            snap.active_transport, snap.is_validated, snap.has_captive_portal
+                            "{} (validated={}, captivePortal={}, metered={})",
+                            snap.active_transport,
+                            snap.is_validated,
+                            snap.has_captive_portal,
+                            snap.is_metered
                         ),
                         numeric_metric: None,
                     });
+                    evidence.push(EvidenceItem {
+                        key: "android_permissions".into(),
+                        label: "Android 16/17 permissions".into(),
+                        value: format!(
+                            "NEARBY_WIFI_DEVICES={}, ACCESS_LOCAL_NETWORK={}",
+                            snap.nearby_wifi_granted, snap.local_network_granted
+                        ),
+                        numeric_metric: None,
+                    });
+                    evidence.push(EvidenceItem {
+                        key: "android_wifi_scan_budget".into(),
+                        label: "Wi-Fi scan throttle budget (4 / 2 min)".into(),
+                        value: format!("{}/4 scans remaining", snap.wifi_scan_budget_remaining),
+                        numeric_metric: Some(snap.wifi_scan_budget_remaining as f64),
+                    });
+                    if let Some(ref proxy) = snap.http_proxy {
+                        evidence.push(EvidenceItem {
+                            key: "android_http_proxy".into(),
+                            label: "LinkProperties HTTP proxy".into(),
+                            value: proxy.clone(),
+                            numeric_metric: None,
+                        });
+                    }
                 }
                 make_probe_result(
                     entry,
@@ -568,11 +598,112 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                         start,
                     );
                 }
+                if let Some(snap) = self.android_snap {
+                    if snap.active_transport != "Wi-Fi" {
+                        return make_probe_result(
+                            entry,
+                            DiagnosisStatus::Passthrough,
+                            FindingSeverity::Info,
+                            Some(format!(
+                                "Active Android transport is {}, not Wi-Fi.",
+                                snap.active_transport
+                            )),
+                            vec![],
+                            None,
+                            start,
+                        );
+                    }
+                    if let Some(rssi) = snap.wifi_rssi_dbm {
+                        let quality = ((rssi + 100) * 2).clamp(0, 100) as u32;
+                        let wifi_in = WifiStickyInput {
+                            connected_ssid: snap
+                                .wifi_ssid
+                                .clone()
+                                .unwrap_or_else(|| "Wi-Fi (SSID hidden by OS)".into()),
+                            current_rssi_dbm: rssi,
+                            signal_quality_pct: quality,
+                            strongest_same_ssid_neighbor_dbm: snap.wifi_strongest_neighbor_dbm,
+                            tx_rate_mbps: snap.wifi_link_speed_mbps,
+                        };
+                        let (status, detail) = evaluate_wifi_sticky(&wifi_in);
+                        let mut evidence = vec![
+                            EvidenceItem {
+                                key: "wifi_ssid".into(),
+                                label: "Connected SSID".into(),
+                                value: wifi_in.connected_ssid,
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "wifi_rssi_dbm".into(),
+                                label: "Current signal (RSSI)".into(),
+                                value: format!("{rssi} dBm ({quality}%)"),
+                                numeric_metric: Some((-rssi) as f64),
+                            },
+                            EvidenceItem {
+                                key: "android_scan_budget".into(),
+                                label: "Wi-Fi scan throttle budget".into(),
+                                value: format!(
+                                    "{}/4 scans remaining (2-min window; cached scanResults used)",
+                                    snap.wifi_scan_budget_remaining
+                                ),
+                                numeric_metric: Some(snap.wifi_scan_budget_remaining as f64),
+                            },
+                            EvidenceItem {
+                                key: "wifi_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ];
+                        if let Some(n) = snap.wifi_strongest_neighbor_dbm {
+                            evidence.push(EvidenceItem {
+                                key: "wifi_strongest_neighbor_dbm".into(),
+                                label: "Strongest same-SSID neighbor".into(),
+                                value: format!("{n} dBm"),
+                                numeric_metric: None,
+                            });
+                        }
+                        return make_probe_result(
+                            entry,
+                            status,
+                            if status == DiagnosisStatus::Confirmed {
+                                FindingSeverity::Warning
+                            } else {
+                                FindingSeverity::Info
+                            },
+                            None,
+                            evidence,
+                            if status == DiagnosisStatus::Confirmed {
+                                entry.repair.clone()
+                            } else {
+                                None
+                            },
+                            start,
+                        );
+                    }
+                    return make_probe_result(
+                        entry,
+                        DiagnosisStatus::Indeterminate,
+                        FindingSeverity::Info,
+                        Some(
+                            "Android requires NEARBY_WIFI_DEVICES permission to inspect Wi-Fi RSSI and roaming neighbors."
+                                .into(),
+                        ),
+                        vec![EvidenceItem {
+                            key: "nearby_wifi_granted".into(),
+                            label: "NEARBY_WIFI_DEVICES granted".into(),
+                            value: snap.nearby_wifi_granted.to_string(),
+                            numeric_metric: None,
+                        }],
+                        None,
+                        start,
+                    );
+                }
                 make_probe_result(
                     entry,
                     DiagnosisStatus::Passthrough,
                     FindingSeverity::Info,
-                    Some("Wi-Fi WLAN API inspection lands on Android in Phase 4.".into()),
+                    Some("No Wi-Fi telemetry available on this platform.".into()),
                     vec![],
                     None,
                     start,
@@ -776,11 +907,75 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                         start,
                     );
                 }
+                if let Some(snap) = self.android_snap {
+                    let tcp_ok = self.dual_stack().ipv4_ok;
+                    let (status, detail) = evaluate_android_vpn(&AndroidVpnInput {
+                        is_vpn_active: snap.is_vpn_active,
+                        is_validated: snap.is_validated,
+                        has_captive_portal: snap.has_captive_portal,
+                        tcp_443_ok: tcp_ok,
+                    });
+                    let repair = if status == DiagnosisStatus::Confirmed {
+                        Some(RepairDescriptor {
+                            action_id: "repair.demo.navigated_network".into(),
+                            risk: RepairRisk::NoRollback,
+                            title_key: "repair.link.nav.title".into(),
+                            description_key: "repair.link.nav.desc".into(),
+                            affects_managed_policy: false,
+                            requires_uac: false,
+                            before_preview: detail.clone(),
+                            after_preview: "Open Android VPN Settings to reconnect or pause Always-on VPN".into(),
+                            android_panel: Some("vpn".into()),
+                            navigation_steps: vec![
+                                "Open Android VPN settings via the button below.".into(),
+                                "Disconnect and reconnect the active VPN profile, or check Always-on VPN block.".into(),
+                            ],
+                        })
+                    } else {
+                        None
+                    };
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Critical
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        if status == DiagnosisStatus::Indeterminate {
+                            Some(detail.clone())
+                        } else {
+                            None
+                        },
+                        vec![
+                            EvidenceItem {
+                                key: "android_vpn_active".into(),
+                                label: "Android TRANSPORT_VPN active".into(),
+                                value: snap.is_vpn_active.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "android_tcp_443_ok".into(),
+                                label: "Direct TCP 1.1.1.1:443 (non-ICMP)".into(),
+                                value: tcp_ok.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "vpn_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        repair,
+                        start,
+                    );
+                }
                 make_probe_result(
                     entry,
                     DiagnosisStatus::Passthrough,
                     FindingSeverity::Info,
-                    Some("Routing table kill-switch probe is Windows-only; Android VPN state lands in Phase 4.".into()),
+                    Some("VPN kill-switch probe requires Windows routing table or Android ConnectivityManager.".into()),
                     vec![],
                     None,
                     start,
@@ -871,6 +1066,61 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
 
             "phase3.captive_portal.ncsi" => {
                 let ncsi = self.ncsi();
+                if let Some(snap) = self.android_snap {
+                    let (status, detail) = evaluate_android_captive(&AndroidCaptiveInput {
+                        capability_captive_portal: snap.has_captive_portal,
+                        is_validated: snap.is_validated,
+                        ncsi_confirmed_portal: ncsi.verdict
+                            == sondakit_probes::captive::CaptivePortalVerdict::CaptivePortalDetected,
+                        tcp_443_ok: ncsi.raw_internet_tcp_ok,
+                    });
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        if status == DiagnosisStatus::Indeterminate {
+                            Some(detail.clone())
+                        } else {
+                            None
+                        },
+                        vec![
+                            EvidenceItem {
+                                key: "android_cap_captive".into(),
+                                label: "NET_CAPABILITY_CAPTIVE_PORTAL".into(),
+                                value: snap.has_captive_portal.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "android_cap_validated".into(),
+                                label: "NET_CAPABILITY_VALIDATED".into(),
+                                value: snap.is_validated.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "raw_internet_tcp_ok".into(),
+                                label: "Direct TCP 1.1.1.1:443".into(),
+                                value: ncsi.raw_internet_tcp_ok.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "ncsi_detail".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        if status == DiagnosisStatus::Confirmed {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
+                        start,
+                    );
+                }
                 let mut evidence = vec![
                     EvidenceItem {
                         key: "ncsi_verdict".into(),
@@ -1197,6 +1447,74 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
 
             "phase4.dns.split_resolution" => {
                 let dns = self.dns_comparison();
+                if let Some(snap) = self.android_snap {
+                    let (status, detail) = evaluate_android_private_dns(&AndroidPrivateDnsInput {
+                        private_dns_active: snap.private_dns_active,
+                        private_dns_server: snap.private_dns_server.clone(),
+                        dns_servers: snap.dns_servers.clone(),
+                        tcp_443_ok: self.dual_stack().ipv4_ok,
+                        system_dns_ok: !dns.system_answers.is_empty(),
+                    });
+                    let repair = if status == DiagnosisStatus::Confirmed {
+                        Some(RepairDescriptor {
+                            action_id: "repair.demo.navigated_network".into(),
+                            risk: RepairRisk::NoRollback,
+                            title_key: "repair.link.nav.title".into(),
+                            description_key: "repair.link.nav.desc".into(),
+                            affects_managed_policy: false,
+                            requires_uac: false,
+                            before_preview: detail.clone(),
+                            after_preview: "Open Android Private DNS settings to verify or set Automatic".into(),
+                            android_panel: Some("dns".into()),
+                            navigation_steps: vec![
+                                "Open Network & internet -> Private DNS.".into(),
+                                "Verify the custom DoT hostname spelling or switch temporarily to Automatic.".into(),
+                            ],
+                        })
+                    } else {
+                        None
+                    };
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "android_private_dns".into(),
+                                label: "Android Private DNS (DoT)".into(),
+                                value: format!(
+                                    "active={}, server={}",
+                                    snap.private_dns_active,
+                                    snap.private_dns_server.as_deref().unwrap_or("automatic/off")
+                                ),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "android_dns_servers".into(),
+                                label: "LinkProperties DNS servers".into(),
+                                value: if snap.dns_servers.is_empty() {
+                                    "None".into()
+                                } else {
+                                    snap.dns_servers.join(", ")
+                                },
+                                numeric_metric: Some(snap.dns_servers.len() as f64),
+                            },
+                            EvidenceItem {
+                                key: "dns_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        repair,
+                        start,
+                    );
+                }
                 let evidence = vec![
                     EvidenceItem {
                         key: "dns_domain_tested".into(),
@@ -2159,6 +2477,15 @@ fn open_android_settings_panel(
 }
 
 #[tauri::command]
+fn request_android_permission(
+    app: AppHandle,
+    permission: String,
+) -> Result<PermissionResponse, String> {
+    app.sondakit_android()
+        .request_diagnostic_permission(permission)
+}
+
+#[tauri::command]
 fn toggle_android_foreground_service(
     app: AppHandle,
     active: bool,
@@ -2278,6 +2605,7 @@ pub fn run() {
             run_phase1_spike_reads,
             run_uac_spike_action,
             open_android_settings_panel,
+            request_android_permission,
             toggle_android_foreground_service,
             get_storage_state,
             save_ui_preference,
@@ -2335,6 +2663,85 @@ mod phase3_live_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn android_sandbox_cascade_runs_with_honest_limits_and_no_false_alarms() {
+        use sondakit_core::{PlatformKind, StorageMode};
+        use sondakit_platform::android::AndroidAdapter;
+
+        let adapter = AndroidAdapter;
+        let env = adapter
+            .collect_environment(StorageMode::Installed, "/data/sondakit".into())
+            .expect("AndroidAdapter::collect_environment must succeed");
+        assert_eq!(env.platform, PlatformKind::Android);
+        assert!(env.platform_limits.len() >= 3);
+
+        let snap = AndroidEnvironmentSnapshot {
+            android_release: "16".into(),
+            sdk_int: 36,
+            device_model: "Pixel Test".into(),
+            battery_percent: Some(82),
+            charging: Some(false),
+            power_source: "battery".into(),
+            battery_health: Some("Good".into()),
+            storage_total_bytes: Some(128_000_000_000),
+            storage_free_bytes: Some(64_000_000_000),
+            is_work_or_mdm_managed: false,
+            active_transport: "Wi-Fi".into(),
+            is_vpn_active: false,
+            is_validated: true,
+            is_metered: false,
+            has_captive_portal: false,
+            interface_name: "wlan0".into(),
+            dns_servers: vec!["1.1.1.1".into()],
+            private_dns_active: false,
+            private_dns_server: None,
+            http_proxy: None,
+            link_addresses: vec!["192.168.1.44/24".into()],
+            mtu: Some(1500),
+            wifi_ssid: Some("HomeWiFi".into()),
+            wifi_rssi_dbm: Some(-56),
+            wifi_link_speed_mbps: Some(433),
+            wifi_strongest_neighbor_dbm: Some(-52),
+            wifi_scan_budget_remaining: 4,
+            nearby_wifi_granted: true,
+            local_network_granted: true,
+            foreground_service_running: false,
+        };
+
+        let exec = LiveCascadeExecutor::new(&adapter, &env, Some(&snap));
+        let engine = CascadeEngine::new(default_catalog());
+        let run = engine.run(RunMode::FullCascade, ProblemDomain::All, env, &exec);
+
+        let all_results: Vec<&ProbeResult> =
+            run.phases.iter().flat_map(|p| p.results.iter()).collect();
+        // Android-only sandbox probe ran with scan budget & permission evidence
+        let sandbox = all_results
+            .iter()
+            .find(|r| r.probe_id == "phase0.android.sandbox")
+            .expect("phase0.android.sandbox must run on Android");
+        assert!(sandbox
+            .evidence
+            .iter()
+            .any(|e| e.key == "android_wifi_scan_budget"));
+        // Windows-only probes (ARP, PMTUD) MUST transparently report Passthrough on Android
+        let arp = all_results
+            .iter()
+            .find(|r| r.probe_id == "phase1.ipv4.arp_conflict")
+            .expect("phase1.ipv4.arp_conflict should be present as Passthrough");
+        assert_eq!(arp.status, DiagnosisStatus::Passthrough);
+        let pmtud = all_results
+            .iter()
+            .find(|r| r.probe_id == "phase3.mtu.pmtud_blackhole")
+            .expect("phase3.mtu.pmtud_blackhole should be present as Passthrough");
+        assert_eq!(pmtud.status, DiagnosisStatus::Passthrough);
+        // Android Wi-Fi sticky check ran cleanly without false alarm at -56 dBm
+        let wifi = all_results
+            .iter()
+            .find(|r| r.probe_id == "phase1.wifi.sticky_interference")
+            .expect("phase1.wifi.sticky_interference must run on Android");
+        assert_eq!(wifi.status, DiagnosisStatus::Rejected);
     }
 
     #[test]

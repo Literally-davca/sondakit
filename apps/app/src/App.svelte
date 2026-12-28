@@ -11,6 +11,7 @@
     fetchStorageState,
     getDiagnosticRun,
     openAndroidSettingsPanel,
+    requestAndroidPermission,
     revertRollbackEntry,
     runCascade,
     runPhase1SpikeReads,
@@ -324,6 +325,16 @@
     }
   }
 
+  async function handleAndroidPermission(perm: 'nearby_wifi' | 'local_network') {
+    try {
+      const res = await requestAndroidPermission(perm);
+      androidActionNote = res.note;
+      await refreshAll();
+    } catch (err) {
+      androidActionNote = String(err);
+    }
+  }
+
   async function handleAndroidPanel(panel: string) {
     try {
       const res = await openAndroidSettingsPanel(panel);
@@ -598,6 +609,31 @@
                     </div>
                   </div>
                 {/each}
+                {#if env.platform === 'android'}
+                  <div class="sk-banner info">
+                    <Icon name="shield" size={18} />
+                    <div class="sk-row-main">
+                      <strong>{t('limits.android.permissions.title')}</strong>
+                      <p class="sk-banner-sub">{t('limits.android.permissions.detail')}</p>
+                    </div>
+                    <div class="sk-hero-controls">
+                      <button
+                        type="button"
+                        class="sk-pill-btn subtle"
+                        onclick={() => void handleAndroidPermission('nearby_wifi')}
+                      >
+                        <span>{t('limits.android.grantNearbyWifi')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="sk-pill-btn subtle"
+                        onclick={() => void handleAndroidPermission('local_network')}
+                      >
+                        <span>{t('limits.android.grantLocalNet')}</span>
+                      </button>
+                    </div>
+                  </div>
+                {/if}
               </div>
             {/if}
           {/if}

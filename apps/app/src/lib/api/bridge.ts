@@ -197,8 +197,12 @@ export interface AndroidEnvironmentSnapshot {
   batteryPercent: number | null;
   charging: boolean | null;
   powerSource: string;
+  batteryHealth?: string | null;
+  storageTotalBytes?: number | null;
+  storageFreeBytes?: number | null;
   isWorkOrMdmManaged: boolean;
   activeTransport: string;
+  isVpnActive?: boolean;
   isValidated: boolean;
   isMetered: boolean;
   hasCaptivePortal: boolean;
@@ -206,9 +210,23 @@ export interface AndroidEnvironmentSnapshot {
   dnsServers: string[];
   privateDnsActive: boolean;
   privateDnsServer: string | null;
+  httpProxy?: string | null;
   linkAddresses: string[];
   mtu: number | null;
+  wifiSsid?: string | null;
+  wifiRssiDbm?: number | null;
+  wifiLinkSpeedMbps?: number | null;
+  wifiStrongestNeighborDbm?: number | null;
+  wifiScanBudgetRemaining?: number;
+  nearbyWifiGranted?: boolean;
+  localNetworkGranted?: boolean;
   foregroundServiceRunning: boolean;
+}
+
+export interface PermissionResponse {
+  granted: boolean;
+  requested: boolean;
+  note: string;
 }
 
 export interface Phase1SpikePayload {
@@ -304,7 +322,44 @@ const previewAudit: AuditRecord[] = [];
 const previewRollbacks: RollbackEntry[] = [];
 let previewProfile = 'baseline';
 
+function isPreviewAndroid(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('platform') === 'android';
+}
+
 function makePreviewEnv(): EnvironmentContext {
+  if (isPreviewAndroid()) {
+    return {
+      platform: 'android',
+      osName: 'Android',
+      osVersion: 'Android 16 (API 36)',
+      architecture: 'aarch64',
+      hostnameRedacted: 'android-device',
+      privilegeLevel: 'sandboxed',
+      power: { source: 'battery', batteryPercent: 78, charging: false },
+      managementMode: 'personal',
+      storageMode: 'installed',
+      dataDirectory: '/data/user/0/org.sondakit.client/files',
+      platformLimits: [
+        {
+          code: 'android.arp_blocked',
+          titleKey: 'limits.android.arp.title',
+          detailKey: 'limits.android.arp.detail',
+        },
+        {
+          code: 'android.wifi_scan_throttled',
+          titleKey: 'limits.android.wifiThrottle.title',
+          detailKey: 'limits.android.wifiThrottle.detail',
+        },
+        {
+          code: 'android.settings_panel_only',
+          titleKey: 'limits.android.settingsPanel.title',
+          detailKey: 'limits.android.settingsPanel.detail',
+        },
+      ],
+      collectedAt: new Date().toISOString(),
+    };
+  }
   return {
     platform: 'windows',
     osName: 'Windows 11',
@@ -946,7 +1001,25 @@ export async function runUacSpikeAction(
 }
 
 export async function openAndroidSettingsPanel(panel: string): Promise<SettingsPanelResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      opened: true,
+      actionUsed: `android.settings.panel.action.${panel.toUpperCase()}`,
+      note: 'Preview simulation of Android Settings.Panel intent.',
+    };
+  }
   return invoke<SettingsPanelResponse>('open_android_settings_panel', { panel });
+}
+
+export async function requestAndroidPermission(permission: string): Promise<PermissionResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      granted: true,
+      requested: true,
+      note: `Preview simulated permission grant for ${permission}.`,
+    };
+  }
+  return invoke<PermissionResponse>('request_android_permission', { permission });
 }
 
 export async function toggleAndroidForegroundService(

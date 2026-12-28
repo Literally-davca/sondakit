@@ -50,6 +50,12 @@ export const en = {
   'limits.android.settingsPanel.title': 'Navigated repairs via Settings.Panel',
   'limits.android.settingsPanel.detail':
     'Android prevents apps from silently mutating network settings. Sondakit opens the exact system panel with 2–3 guided steps.',
+  'limits.android.permissions.title': 'Optional Android 16/17 diagnostic permissions',
+  'limits.android.permissions.detail':
+    'NEARBY_WIFI_DEVICES (Android 13–16, neverForLocation) reads Wi-Fi signal & roaming neighbors. ACCESS_LOCAL_NETWORK (Android 17) enables local mDNS printer discovery. Nothing is collected or sent.',
+  'limits.android.grantNearbyWifi': 'Allow Nearby Wi-Fi',
+  'limits.android.grantLocalNet': 'Allow Local Network',
+  'limits.android.granted': 'Granted',
 
   'dashboard.startHere': 'Start here — blocking root cause detected',
   'dashboard.openFinding': 'Inspect in cascade',
