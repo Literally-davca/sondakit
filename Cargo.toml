@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sondakit-core",
+    "crates/sondakit-probes",
+    "crates/sondakit-safety",
+    "crates/sondakit-storage",
+    "crates/sondakit-report",
+    "crates/sondakit-platform",
+    "crates/tauri-plugin-sondakit-android",
+    "apps/app/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4", "serde"] }

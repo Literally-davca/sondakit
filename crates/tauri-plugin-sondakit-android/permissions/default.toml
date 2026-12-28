@@ -1,0 +1,7 @@
+[default]
+description = "Default permissions for the internal Sondakit Android native bridge"
+permissions = [
+  "allow-get-environment-snapshot",
+  "allow-open-settings-panel",
+  "allow-toggle-foreground-service",
+]

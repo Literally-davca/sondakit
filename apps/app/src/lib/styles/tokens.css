@@ -1,0 +1,138 @@
+/* Open Workspace OKLCH design tokens for Sondakit (Light default + Dark with matched contrast) */
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: oklch(0.976 0.008 258);       /* ~#f6f8fc */
+  --surface-panel: oklch(1 0 0);             /* #ffffff single main panel */
+  --surface-subtle: oklch(0.968 0.009 258);  /* recessed section row */
+  --surface-hover: oklch(0.948 0.016 258);
+  --surface-popover: oklch(1 0 0);           /* guaranteed solid opaque dropdown/popover */
+  --surface-rail-active: oklch(0.905 0.055 256); /* pastel blue active pill */
+
+  /* Borders */
+  --border-subtle: oklch(0.905 0.012 258);
+  --border-strong: oklch(0.835 0.018 258);
+
+  /* Text */
+  --text-primary: oklch(0.235 0.004 260);    /* ~#1f1f1f */
+  --text-secondary: oklch(0.495 0.012 256);  /* ~#5f6368 */
+  --text-on-accent: oklch(1 0 0);
+
+  /* Brand & semantic accents */
+  --accent-primary: oklch(0.495 0.195 262);       /* ~#0b57d0 */
+  --accent-primary-hover: oklch(0.44 0.195 262);
+  --accent-primary-soft: oklch(0.925 0.045 258);  /* pastel blue pill */
+  --accent-primary-ink: oklch(0.37 0.165 262);
+
+  /* Risk / status pastels */
+  --status-ok-bg: oklch(0.94 0.055 152);
+  --status-ok-ink: oklch(0.41 0.135 148);
+  --status-warn-bg: oklch(0.955 0.06 82);
+  --status-warn-ink: oklch(0.45 0.125 68);
+  --status-err-bg: oklch(0.94 0.05 22);
+  --status-err-ink: oklch(0.47 0.175 25);
+
+  /* Shadows */
+  --shadow-panel: 0 1px 2px oklch(0.2 0.02 260 / 0.05), 0 4px 16px oklch(0.2 0.02 260 / 0.04);
+  --shadow-popover: 0 6px 24px oklch(0.2 0.02 260 / 0.14), 0 1px 3px oklch(0.2 0.02 260 / 0.08);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Surfaces (matched contrast ratios) */
+  --bg-canvas: oklch(0.185 0.01 262);
+  --surface-panel: oklch(0.23 0.012 262);
+  --surface-subtle: oklch(0.265 0.014 262);
+  --surface-hover: oklch(0.305 0.018 262);
+  --surface-popover: oklch(0.275 0.014 262); /* guaranteed solid opaque dropdown/popover */
+  --surface-rail-active: oklch(0.35 0.075 260);
+
+  /* Borders */
+  --border-subtle: oklch(0.33 0.014 262);
+  --border-strong: oklch(0.42 0.018 262);
+
+  /* Text */
+  --text-primary: oklch(0.935 0.006 260);
+  --text-secondary: oklch(0.755 0.012 260);
+  --text-on-accent: oklch(0.16 0.02 262);
+
+  /* Brand & semantic accents */
+  --accent-primary: oklch(0.745 0.135 258);
+  --accent-primary-hover: oklch(0.80 0.12 258);
+  --accent-primary-soft: oklch(0.33 0.07 260);
+  --accent-primary-ink: oklch(0.87 0.085 258);
+
+  /* Risk / status pastels */
+  --status-ok-bg: oklch(0.31 0.065 152);
+  --status-ok-ink: oklch(0.84 0.115 150);
+  --status-warn-bg: oklch(0.34 0.065 78);
+  --status-warn-ink: oklch(0.87 0.105 80);
+  --status-err-bg: oklch(0.32 0.075 25);
+  --status-err-ink: oklch(0.86 0.115 24);
+
+  /* Shadows */
+  --shadow-panel: 0 1px 2px oklch(0 0 0 / 0.35), 0 8px 24px oklch(0 0 0 / 0.28);
+  --shadow-popover: 0 10px 30px oklch(0 0 0 / 0.52), 0 2px 6px oklch(0 0 0 / 0.35);
+}
+
+:root {
+  --font-sans: 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Code', 'Consolas', monospace;
+  --radius-panel: 24px;
+  --radius-section: 16px;
+  --radius-pill: 9999px;
+  --rail-width: 64px;
+  --motion-fast: 150ms;
+  --motion-base: 210ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

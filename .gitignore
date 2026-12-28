@@ -1,0 +1,39 @@
+# Rust / Cargo
+/target
+Cargo.lock
+**/target/
+
+# Node / Frontend
+node_modules/
+apps/app/dist/
+apps/app/.svelte-kit/
+*.tsbuildinfo
+
+# Tauri / Android build outputs
+apps/app/src-tauri/gen/android/app/build/
+apps/app/src-tauri/gen/android/.gradle/
+apps/app/src-tauri/gen/android/local.properties
+apps/app/src-tauri/gen/android/app/src/main/jniLibs/
+apps/app/src-tauri/gen/schemas/
+
+# Signing keys & secrets (never commit)
+*.jks
+*.keystore
+keystore.properties
+*.pfx
+*.p12
+
+# Local runtime & portable test data
+dist-windows/
+dist-android/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

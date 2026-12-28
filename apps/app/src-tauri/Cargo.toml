@@ -1,0 +1,24 @@
+[package]
+name = "sondakit-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "sondakit_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sondakit-core = { path = "../../../crates/sondakit-core" }
+sondakit-safety = { path = "../../../crates/sondakit-safety" }
+sondakit-storage = { path = "../../../crates/sondakit-storage" }
+sondakit-platform = { path = "../../../crates/sondakit-platform" }
+tauri-plugin-sondakit-android = { path = "../../../crates/tauri-plugin-sondakit-android" }
