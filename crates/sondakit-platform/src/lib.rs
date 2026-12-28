@@ -20,6 +20,8 @@ pub mod windows;
 pub mod windows_net;
 #[cfg(target_os = "windows")]
 pub mod windows_printer;
+#[cfg(target_os = "windows")]
+pub mod windows_sys;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +131,11 @@ pub trait PlatformAdapter: Send + Sync {
         &self,
         recent_events: &[SystemEventEntry],
     ) -> Result<sondakit_probes::printer::WindowsPrinterAuditInput, PlatformError>;
+
+    fn collect_system_hw_diagnostics(
+        &self,
+        recent_events: &[SystemEventEntry],
+    ) -> Result<sondakit_probes::system_hw::WindowsSystemHwSnapshot, PlatformError>;
 }
 
 pub fn create_platform_adapter() -> Box<dyn PlatformAdapter> {

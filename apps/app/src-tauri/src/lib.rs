@@ -38,6 +38,11 @@ use sondakit_probes::printer::{
     evaluate_printnightmare, evaluate_usb_printer_suspend, evaluate_windows_printer_path,
     probe_printer_ip, send_raw_test_page, PrinterIpProbeResult, WindowsPrinterAuditInput,
 };
+use sondakit_probes::system_hw::{
+    evaluate_audio_bluetooth, evaluate_bsod_restarts, evaluate_camera_mic, evaluate_disk_and_wu,
+    evaluate_fast_startup, evaluate_security_posture, evaluate_slow_boot, evaluate_smart_nvme,
+    evaluate_thermal_3_stage, StorageHealthVerdict, WindowsSystemHwSnapshot,
+};
 use sondakit_safety::{
     execute_guarded_repair, execute_guarded_rollback, validate_repair_gate, AuditRecord,
     RepairExecutionOutcome, RollbackEntry,
@@ -129,6 +134,7 @@ struct LiveCascadeExecutor<'a> {
     adapters: Result<Vec<NetworkAdapterSummary>, String>,
     win_net: Option<WindowsNetworkSnapshot>,
     win_printer: Option<WindowsPrinterAuditInput>,
+    win_sys: Option<WindowsSystemHwSnapshot>,
     has_global_ipv6: bool,
     active_mtu: u16,
     system_dns_v4: Option<Ipv4Addr>,
@@ -190,6 +196,7 @@ impl<'a> LiveCascadeExecutor<'a> {
         };
 
         let win_printer = platform.collect_printer_diagnostics(&recent_events).ok();
+        let win_sys = platform.collect_system_hw_diagnostics(&recent_events).ok();
 
         Self {
             platform,
@@ -197,6 +204,7 @@ impl<'a> LiveCascadeExecutor<'a> {
             adapters,
             win_net,
             win_printer,
+            win_sys,
             has_global_ipv6,
             active_mtu,
             system_dns_v4,
@@ -1930,6 +1938,613 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                     DiagnosisStatus::Passthrough,
                     FindingSeverity::Info,
                     Some("USB Selective Suspend check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.storage.smart_trend" => {
+                if let Some(ref sys) = self.win_sys {
+                    if let Some(drive) = sys.smart_drives.first() {
+                        let (status, verdict, detail) = evaluate_smart_nvme(drive);
+                        let sev = match verdict {
+                            StorageHealthVerdict::HardwareFailureRiskNoFsck => {
+                                FindingSeverity::Critical
+                            }
+                            StorageHealthVerdict::CableErrorOnly => FindingSeverity::Warning,
+                            _ => FindingSeverity::Info,
+                        };
+                        return make_probe_result(
+                            entry,
+                            status,
+                            sev,
+                            if status == DiagnosisStatus::Indeterminate {
+                                Some(detail.clone())
+                            } else {
+                                None
+                            },
+                            vec![
+                                EvidenceItem {
+                                    key: "drive_model".into(),
+                                    label: "Primary storage drive".into(),
+                                    value: drive.model.clone(),
+                                    numeric_metric: None,
+                                },
+                                EvidenceItem {
+                                    key: "smart_verdict".into(),
+                                    label: "SMART / NVMe status".into(),
+                                    value: detail,
+                                    numeric_metric: None,
+                                },
+                            ],
+                            if status == DiagnosisStatus::Confirmed {
+                                entry.repair.clone()
+                            } else {
+                                None
+                            },
+                            start,
+                        );
+                    }
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("SMART/NVMe drive probe applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.audio.profile_check" => {
+                if let Some(ref sys) = self.win_sys {
+                    let (status, detail) = evaluate_audio_bluetooth(sys);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "audio_service_enabled".into(),
+                                label: "Windows Audio service (Audiosrv)".into(),
+                                value: sys.audio_service_enabled.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "bluetooth_service_enabled".into(),
+                                label: "Bluetooth Support service (bthserv)".into(),
+                                value: sys.bluetooth_service_enabled.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "audio_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        if status == DiagnosisStatus::Confirmed {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
+                        start,
+                    );
+                }
+                if self.android_snap.is_some() {
+                    return make_probe_result(
+                        entry,
+                        DiagnosisStatus::Rejected,
+                        FindingSeverity::Info,
+                        None,
+                        vec![EvidenceItem {
+                            key: "android_audio_note".into(),
+                            label: "Android volume & Bluetooth audio".into(),
+                            value: "Use Settings.Panel volume control or Bluetooth device profile settings.".into(),
+                            numeric_metric: None,
+                        }],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Audio probe unavailable on this platform.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.system.fast_startup" => {
+                if let Some(ref sys) = self.win_sys {
+                    let (status, detail) = evaluate_fast_startup(&sys.fast_startup);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "hiberboot_enabled".into(),
+                                label: "Fast Startup (HiberbootEnabled)".into(),
+                                value: sys.fast_startup.hiberboot_enabled.to_string(),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "kernel_uptime_hours".into(),
+                                label: "Kernel uptime".into(),
+                                value: format!("{:.1} hours", sys.fast_startup.uptime_hours),
+                                numeric_metric: Some(sys.fast_startup.uptime_hours),
+                            },
+                            EvidenceItem {
+                                key: "fast_startup_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        if status == DiagnosisStatus::Confirmed {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Fast Startup check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.hardware.thermal_filter" => {
+                if let Some(ref sys) = self.win_sys {
+                    let (status, genuine, detail) = evaluate_thermal_3_stage(&sys.thermal_events);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Critical
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "thermal_genuine_events".into(),
+                                label: "Confirmed post-boot AC thermal events".into(),
+                                value: genuine.to_string(),
+                                numeric_metric: Some(genuine as f64),
+                            },
+                            EvidenceItem {
+                                key: "thermal_verdict".into(),
+                                label: "3-Stage Filter Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Thermal 3-stage Event 37/105 filter applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.storage.disk_wu" => {
+                if let Some(ref sys) = self.win_sys {
+                    let (status, detail) = evaluate_disk_and_wu(&sys.disk_and_wu);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "system_drive_free_gb".into(),
+                                label: "C: free space".into(),
+                                value: format!(
+                                    "{:.1} GB / {:.0} GB",
+                                    sys.disk_and_wu.system_drive_free_gb,
+                                    sys.disk_and_wu.system_drive_total_gb
+                                ),
+                                numeric_metric: Some(sys.disk_and_wu.system_drive_free_gb),
+                            },
+                            EvidenceItem {
+                                key: "temp_and_cbs_mb".into(),
+                                label: "Temp & CBS.log footprint".into(),
+                                value: format!(
+                                    "Temp={:.1} MB, CBS.log={:.1} MB",
+                                    sys.disk_and_wu.temp_dir_mb, sys.disk_and_wu.cbs_log_mb
+                                ),
+                                numeric_metric: Some(sys.disk_and_wu.temp_dir_mb),
+                            },
+                            EvidenceItem {
+                                key: "disk_wu_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Windows disk & Update service check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.system.bsod_restarts" => {
+                if let Some(ref sys) = self.win_sys {
+                    let (status, detail) = evaluate_bsod_restarts(sys);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "bsod_bugcheck_count".into(),
+                                label: "BugCheck 1001 / Kernel-Power 41".into(),
+                                value: format!(
+                                    "BugCheck={}, Kernel-Power 41={}",
+                                    sys.bsod_bugcheck_1001_count, sys.unexpected_power_41_count
+                                ),
+                                numeric_metric: Some(
+                                    (sys.bsod_bugcheck_1001_count + sys.unexpected_power_41_count)
+                                        as f64,
+                                ),
+                            },
+                            EvidenceItem {
+                                key: "bsod_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("BSOD Event Log check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.system.slow_boot" => {
+                if let Some(ref sys) = self.win_sys {
+                    let (status, detail) = evaluate_slow_boot(sys);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "startup_items_count".into(),
+                                label: "Startup Run entries (HKCU+HKLM)".into(),
+                                value: format!(
+                                    "{} ({})",
+                                    sys.startup_items_count,
+                                    sys.startup_items_preview.join(", ")
+                                ),
+                                numeric_metric: Some(sys.startup_items_count as f64),
+                            },
+                            EvidenceItem {
+                                key: "slow_boot_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Startup Run check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.security.posture" => {
+                if let Some(ref sys) = self.win_sys {
+                    let (status, detail) = evaluate_security_posture(sys);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "firewall_profiles".into(),
+                                label: "Windows Firewall (Domain/Private/Public)".into(),
+                                value: format!(
+                                    "{}/{}/{}",
+                                    sys.firewall_domain_enabled,
+                                    sys.firewall_private_enabled,
+                                    sys.firewall_public_enabled
+                                ),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "defender_secure_boot".into(),
+                                label: "Defender & UEFI Secure Boot".into(),
+                                value: format!(
+                                    "Defender={}, SecureBoot={:?}",
+                                    sys.defender_service_enabled, sys.secure_boot_enabled
+                                ),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "security_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Windows security posture check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.hardware.device_manager" => {
+                if let Some(ref sys) = self.win_sys {
+                    let status = if sys.problem_devices_count > 0 {
+                        DiagnosisStatus::Confirmed
+                    } else {
+                        DiagnosisStatus::Rejected
+                    };
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if sys.problem_devices_count > 0 {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![EvidenceItem {
+                            key: "problem_devices_count".into(),
+                            label: "Problem devices (PCI/USB ConfigFlags)".into(),
+                            value: if sys.problem_devices_count == 0 {
+                                "0 problem devices".into()
+                            } else {
+                                format!(
+                                    "{}: {}",
+                                    sys.problem_devices_count,
+                                    sys.problem_devices_preview.join(", ")
+                                )
+                            },
+                            numeric_metric: Some(sys.problem_devices_count as f64),
+                        }],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Device Manager check applies to Windows.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.hardware.battery_storage" => {
+                if let Some(snap) = self.android_snap {
+                    let free_gb = snap
+                        .storage_free_bytes
+                        .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+                    let total_gb = snap
+                        .storage_total_bytes
+                        .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+                    let low_storage = match (free_gb, total_gb) {
+                        (Some(f), Some(t)) if t > 0.0 => (f / t) < 0.10 || f < 2.0,
+                        _ => false,
+                    };
+                    let bad_bat = matches!(
+                        snap.battery_health.as_deref(),
+                        Some("Overheat" | "Dead" | "OverVoltage")
+                    );
+                    let confirmed = low_storage || bad_bat;
+                    return make_probe_result(
+                        entry,
+                        if confirmed {
+                            DiagnosisStatus::Confirmed
+                        } else {
+                            DiagnosisStatus::Rejected
+                        },
+                        if confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "android_battery_health".into(),
+                                label: "Android battery".into(),
+                                value: format!(
+                                    "{}% (health={})",
+                                    snap.battery_percent
+                                        .map(|p| p.to_string())
+                                        .unwrap_or_else(|| "n/a".into()),
+                                    snap.battery_health.as_deref().unwrap_or("Unknown")
+                                ),
+                                numeric_metric: snap.battery_percent.map(|p| p as f64),
+                            },
+                            EvidenceItem {
+                                key: "android_storage_free_gb".into(),
+                                label: "Android internal storage".into(),
+                                value: match (free_gb, total_gb) {
+                                    (Some(f), Some(t)) => format!("{f:.1} GB / {t:.1} GB free"),
+                                    _ => "Unavailable".into(),
+                                },
+                                numeric_metric: free_gb,
+                            },
+                        ],
+                        None,
+                        start,
+                    );
+                }
+                if let Some(ref sys) = self.win_sys {
+                    return make_probe_result(
+                        entry,
+                        DiagnosisStatus::Rejected,
+                        FindingSeverity::Info,
+                        None,
+                        vec![EvidenceItem {
+                            key: "windows_battery".into(),
+                            label: "Battery status".into(),
+                            value: if sys.battery_present {
+                                format!(
+                                    "Battery present ({}%)",
+                                    sys.battery_percent
+                                        .map(|p| p.to_string())
+                                        .unwrap_or_else(|| "n/a".into())
+                                )
+                            } else {
+                                "Desktop / AC-only (no battery installed)".into()
+                            },
+                            numeric_metric: sys.battery_percent.map(|p| p as f64),
+                        }],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Battery & storage overview unavailable.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.privacy.camera_mic" => {
+                if let Some(ref sys) = self.win_sys {
+                    let (status, detail) = evaluate_camera_mic(sys);
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "camera_privacy".into(),
+                                label: "Camera permission & active apps".into(),
+                                value: format!(
+                                    "allowed={:?}, active=[{}]",
+                                    sys.camera_global_allowed,
+                                    sys.camera_active_apps.join(", ")
+                                ),
+                                numeric_metric: Some(sys.camera_active_apps.len() as f64),
+                            },
+                            EvidenceItem {
+                                key: "mic_privacy".into(),
+                                label: "Microphone permission & active apps".into(),
+                                value: format!(
+                                    "allowed={:?}, active=[{}]",
+                                    sys.mic_global_allowed,
+                                    sys.mic_active_apps.join(", ")
+                                ),
+                                numeric_metric: Some(sys.mic_active_apps.len() as f64),
+                            },
+                            EvidenceItem {
+                                key: "camera_mic_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: detail,
+                                numeric_metric: None,
+                            },
+                        ],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Camera/microphone ConsentStore check applies to Windows.".into()),
                     vec![],
                     None,
                     start,

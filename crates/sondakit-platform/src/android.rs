@@ -139,6 +139,16 @@ impl PlatformAdapter for AndroidAdapter {
             feature: "windows_print_spooler_use_android_nsd",
         })
     }
+
+    fn collect_system_hw_diagnostics(
+        &self,
+        _recent_events: &[SystemEventEntry],
+    ) -> Result<sondakit_probes::system_hw::WindowsSystemHwSnapshot, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Android,
+            feature: "windows_system_hw_use_android_snapshot",
+        })
+    }
 }
 
 pub fn android_sandbox_limits() -> Vec<PlatformLimitNotice> {

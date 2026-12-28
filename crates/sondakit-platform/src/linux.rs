@@ -117,4 +117,14 @@ impl PlatformAdapter for LinuxStubAdapter {
             feature: "printer_diagnostics",
         })
     }
+
+    fn collect_system_hw_diagnostics(
+        &self,
+        _recent_events: &[SystemEventEntry],
+    ) -> Result<sondakit_probes::system_hw::WindowsSystemHwSnapshot, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: PlatformKind::Linux,
+            feature: "system_hw_diagnostics",
+        })
+    }
 }

@@ -269,6 +269,13 @@ impl PlatformAdapter for WindowsAdapter {
             recent_events,
         ))
     }
+
+    fn collect_system_hw_diagnostics(
+        &self,
+        recent_events: &[SystemEventEntry],
+    ) -> Result<sondakit_probes::system_hw::WindowsSystemHwSnapshot, PlatformError> {
+        Ok(crate::windows_sys::collect_windows_system_hw(recent_events))
+    }
 }
 
 /// Checks all 5 Windows Pending Reboot sources without admin rights, distinguishing
