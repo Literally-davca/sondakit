@@ -5,6 +5,8 @@ import { resolve } from 'node:path';
 import App from './App.svelte';
 import { en } from './lib/i18n/en';
 import { t } from './lib/i18n';
+import { isNewerSemver } from './lib/api/updateCheck';
+import { importTechnicianReport } from './lib/api/bridge';
 
 describe('Sondakit Phase 1 & 2 UI, cascade, rollback & regressions', () => {
   it('resolves all EN i18n keys cleanly without empty strings', () => {
@@ -121,5 +123,118 @@ describe('Sondakit Phase 1 & 2 UI, cascade, rollback & regressions', () => {
 
     const appSource = readFileSync(resolve(__dirname, 'App.svelte'), 'utf8');
     expect(appSource).toContain('background-color: var(--surface-popover);');
+  });
+
+  it('renders Standalone Toolbox with all 9 atomic tools and runs a tool cleanly', async () => {
+    render(App);
+    const toolsNav = screen.getAllByRole('button', { name: t('nav.tools') })[0];
+    await fireEvent.click(toolsNav);
+
+    const grid = await screen.findByTestId('toolbox-grid');
+    expect(grid.querySelectorAll('.sk-tool-card').length).toBe(9);
+
+    const runBtns = screen.getAllByRole('button', { name: t('tools.runBtn') });
+    await fireEvent.click(runBtns[1]); // IPv4 vs IPv6 dual-stack
+    expect(await screen.findByText(/Preview completed dual_stack/i)).toBeTruthy();
+  });
+
+  it('defaults all 5 report anonymization checkboxes to checked and strips repairs on technician import', async () => {
+    render(App);
+    const logNav = screen.getAllByRole('button', { name: t('nav.log') })[0];
+    await fireEvent.click(logNav);
+
+    const panel = await screen.findByTestId('report-panel');
+    const checkboxes = [...panel.querySelectorAll('input[type="checkbox"]')] as HTMLInputElement[];
+    expect(checkboxes.length).toBe(5);
+    for (const cb of checkboxes) {
+      expect(cb.checked).toBe(true);
+    }
+
+    const imported = await importTechnicianReport(
+      JSON.stringify({
+        schemaVersion: 'sondakit.report.v1',
+        appName: 'Sondakit',
+        appVersion: '0.1.0',
+        generatedAt: new Date().toISOString(),
+        readOnlyImport: false,
+        anonymization: {
+          redactUsernames: true,
+          redactFilePaths: true,
+          redactSerialNumbers: true,
+          redactPublicIps: true,
+          redactWifiIdentifiers: true,
+        },
+        run: {
+          id: 'ext-1',
+          startedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          mode: 'full_cascade',
+          targetDomain: 'all',
+          environment: {
+            platform: 'windows',
+            osName: 'Windows',
+            osVersion: '11',
+            architecture: 'x86_64',
+            hostnameRedacted: '<REDACTED-HOST>',
+            privilegeLevel: 'standard',
+            power: { source: 'ac', batteryPercent: 100, charging: false },
+            managementMode: 'personal',
+            storageMode: 'portable',
+            dataDirectory: '<REDACTED-PATH>',
+            platformLimits: [],
+            collectedAt: new Date().toISOString(),
+          },
+          phases: [
+            {
+              phase: 'phase2_ip_routing_vpn_proxy',
+              labelKey: 'cascade.phase.2',
+              state: 'warning',
+              skipReason: null,
+              results: [
+                {
+                  probeId: 'phase2.vpn.kill_switch',
+                  phase: 'phase2_ip_routing_vpn_proxy',
+                  domain: 'vpn_proxy_auth',
+                  frequency: 'common',
+                  status: 'DS_CONFIRMED',
+                  severity: 'warning',
+                  titleKey: 'probe.phase2.vpnKillSwitch.title',
+                  causeKey: 'probe.phase2.vpnKillSwitch.cause',
+                  remediationKey: 'probe.phase2.vpnKillSwitch.remediation',
+                  indeterminateReason: null,
+                  evidence: [],
+                  repair: {
+                    actionId: 'repair.demo.guided_config',
+                    risk: 'RR_ROLLBACK',
+                    titleKey: 'repair.guided.demo.title',
+                    descriptionKey: 'repair.guided.demo.desc',
+                    affectsManagedPolicy: false,
+                    requiresUac: false,
+                    beforePreview: 'a',
+                    afterPreview: 'b',
+                    androidPanel: null,
+                    navigationSteps: [],
+                  },
+                  durationMs: 1,
+                },
+              ],
+            },
+          ],
+          rootCauseProbeId: null,
+          summary: { confirmed: 1, rejected: 0, indeterminate: 0, passthrough: 0, skippedPhases: 0 },
+        },
+      }),
+    );
+
+    expect(imported.readOnlyImport).toBe(true);
+    expect(imported.run.phases[0].results[0].repair).toBeNull();
+  });
+
+  it('compares semantic versions accurately for manual click-only GitHub Release check', () => {
+    expect(isNewerSemver('0.1.0', 'v0.2.0')).toBe(true);
+    expect(isNewerSemver('0.1.0', 'v0.1.1')).toBe(true);
+    expect(isNewerSemver('0.1.0', 'v0.1.0')).toBe(false);
+    expect(isNewerSemver('0.2.0', 'v0.1.9')).toBe(false);
+    expect(isNewerSemver('0.1.0', 'invalid')).toBe(false);
   });
 });

@@ -386,6 +386,11 @@ export const en = {
   'report.exitReadOnly': 'Exit read-only report',
   'report.savedOk': 'Saved report files to',
 
+  'update.title': 'Version & manual update check',
+  'update.desc': 'Sondakit never checks for updates in the background. Click below only if you want to query GitHub Releases.',
+  'update.btn': 'Check GitHub Releases',
+  'update.checking': 'Checking...',
+
   'status.ok': 'Verified',
   'status.warn': 'Limited',
   'status.pending': 'Ready',

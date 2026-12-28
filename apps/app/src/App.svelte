@@ -8,6 +8,11 @@
   import ToolboxView from './lib/components/ToolboxView.svelte';
   import { t, type TranslationKey } from './lib/i18n';
   import {
+    CURRENT_APP_VERSION,
+    checkGitHubReleaseManually,
+    type UpdateCheckResult,
+  } from './lib/api/updateCheck';
+  import {
     diffDiagnosticRuns,
     fetchEnvironmentContext,
     fetchStorageState,
@@ -57,6 +62,8 @@
   let activeDiff = $state<RunDiff | null>(null);
   let rollbackNotice = $state<RepairExecutionOutcome | null>(null);
   let rollbackErr = $state<string | null>(null);
+  let updateBusy = $state(false);
+  let updateResult = $state<UpdateCheckResult | null>(null);
 
   // Platform spike controls (Tools tab)
   let showNetworkEvidence = $state(false);
@@ -300,6 +307,15 @@
   async function runDiffComparison() {
     if (!diffOlderId || !diffNewerId) return;
     activeDiff = await diffDiagnosticRuns(diffOlderId, diffNewerId);
+  }
+
+  async function handleManualUpdateCheck() {
+    updateBusy = true;
+    try {
+      updateResult = await checkGitHubReleaseManually();
+    } finally {
+      updateBusy = false;
+    }
   }
 
   async function handleRevertRollback(rollbackId: string) {
@@ -1038,6 +1054,22 @@
               activeTab = 'cascade';
             }}
           />
+
+          <div class="sk-banner info" style="flex-wrap: wrap; margin-bottom: 16px;">
+            <Icon name="info" size={18} />
+            <div class="sk-row-main" style="min-width: 220px;">
+              <strong>{t('update.title')} (v{CURRENT_APP_VERSION})</strong>
+              <p class="sk-banner-sub">{updateResult ? updateResult.message : t('update.desc')}</p>
+            </div>
+            <button
+              type="button"
+              class="sk-pill-btn subtle"
+              disabled={updateBusy}
+              onclick={() => void handleManualUpdateCheck()}
+            >
+              <span>{updateBusy ? t('update.checking') : t('update.btn')}</span>
+            </button>
+          </div>
         </section>
 
         <!-- Rollback Center -->
