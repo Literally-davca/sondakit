@@ -10,7 +10,7 @@ use sondakit_core::{
 use sondakit_platform::{create_platform_adapter, PlatformAdapter, UacSpikeOutcome, UacSpikeStatus};
 use sondakit_safety::{validate_repair_gate, AuditRecord, RollbackEntry};
 use sondakit_storage::{resolve_storage_paths, LocalStore, StoragePaths, StoredSnapshotSummary};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_sondakit_android::{
     AndroidEnvironmentSnapshot, ForegroundServiceResponse, SettingsPanelResponse,
     SondakitAndroidExt,
@@ -360,17 +360,43 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_sondakit_android::init())
         .setup(|app| {
-            let fallback_dir = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("./data"));
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+            // Check portable marker FIRST so installed app_local_data_dir is never touched in USB portable mode.
+            let is_portable = exe_dir
+                .as_deref()
+                .map(|d| d.join(sondakit_storage::PORTABLE_MARKER_FILE).exists())
+                .unwrap_or(false);
+            let fallback_dir = if is_portable {
+                PathBuf::from("./data")
+            } else {
+                app.path()
+                    .app_local_data_dir()
+                    .unwrap_or_else(|_| PathBuf::from("./data"))
+            };
             let paths = resolve_storage_paths(exe_dir.as_deref(), &fallback_dir);
 
             let store = LocalStore::open(&paths.db_path).or_else(|_| LocalStore::open_in_memory())?;
             let platform = create_platform_adapter();
+
+            let mut win_builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+            #[cfg(not(target_os = "android"))]
+            {
+                win_builder = win_builder
+                    .title("Sondakit")
+                    .inner_size(1180.0, 780.0)
+                    .min_inner_size(360.0, 580.0)
+                    .resizable(true);
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(ref webview_dir) = paths.webview_cache_dir {
+                let _ = std::fs::create_dir_all(webview_dir);
+                win_builder = win_builder.data_directory(webview_dir.clone());
+            }
+            win_builder.build()?;
 
             app.manage(AppState {
                 store: Mutex::new(store),
