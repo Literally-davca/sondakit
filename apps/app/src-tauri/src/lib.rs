@@ -38,6 +38,10 @@ use sondakit_probes::printer::{
     evaluate_printnightmare, evaluate_usb_printer_suspend, evaluate_windows_printer_path,
     probe_printer_ip, send_raw_test_page, PrinterIpProbeResult, WindowsPrinterAuditInput,
 };
+use sondakit_probes::toolbox::{
+    audit_path_entries, check_smb_445, parse_hosts_overrides, run_connection_quality_probe,
+    send_wol_magic_packet,
+};
 use sondakit_probes::system_hw::{
     evaluate_audio_bluetooth, evaluate_bsod_restarts, evaluate_camera_mic, evaluate_disk_and_wu,
     evaluate_fast_startup, evaluate_security_posture, evaluate_slow_boot, evaluate_smart_nvme,
@@ -49,6 +53,7 @@ use sondakit_safety::{
 };
 use sondakit_storage::{
     resolve_storage_paths, LocalStore, StoragePaths, StoredRunSummary, StoredSnapshotSummary,
+    ToolRunRecord,
 };
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_sondakit_android::{
@@ -92,6 +97,7 @@ pub struct StorageStatePayload {
     pub demo_repair_profile: String,
     pub snapshots: Vec<StoredSnapshotSummary>,
     pub runs: Vec<StoredRunSummary>,
+    pub tool_runs: Vec<ToolRunRecord>,
     pub audit_log: Vec<AuditRecord>,
     pub rollback_entries: Vec<RollbackEntry>,
 }
@@ -3349,6 +3355,329 @@ fn toggle_android_foreground_service(
 }
 
 #[tauri::command]
+fn run_toolbox_tool(
+    app: AppHandle,
+    tool_id: String,
+    target: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ToolRunRecord, String> {
+    let (env, android_snap) = collect_live_environment(&app, &state)?;
+    let target_clean = target.unwrap_or_default().trim().to_string();
+
+    let (status, target_used, summary, details_val) = match tool_id.as_str() {
+        "printer_ip" => {
+            let ip_str = if target_clean.is_empty() {
+                return Err("Please enter a printer IP address (e.g. 192.168.1.50).".into());
+            } else {
+                target_clean.clone()
+            };
+            let parsed: IpAddr = ip_str
+                .parse()
+                .map_err(|_| format!("Invalid IP address: '{ip_str}'"))?;
+            let res = probe_printer_ip(parsed, Duration::from_millis(800));
+            let st = if res.port_9100_raw_open || res.port_631_ipp_open {
+                if res.snmp_reachable { "ok" } else { "warn" }
+            } else {
+                "err"
+            };
+            (
+                st.to_string(),
+                ip_str,
+                res.summary.clone(),
+                serde_json::to_value(&res).unwrap_or_default(),
+            )
+        }
+        "printer_raw_test" => {
+            let ip_str = if target_clean.is_empty() {
+                return Err("Please enter a printer IP address for RAW test page.".into());
+            } else {
+                target_clean.clone()
+            };
+            let parsed: IpAddr = ip_str
+                .parse()
+                .map_err(|_| format!("Invalid IP address: '{ip_str}'"))?;
+            match send_raw_test_page(parsed, Duration::from_millis(1500)) {
+                Ok(msg) => ("ok".into(), ip_str, msg.clone(), serde_json::json!({ "message": msg })),
+                Err(err) => ("err".into(), ip_str, err.clone(), serde_json::json!({ "error": err })),
+            }
+        }
+        "dual_stack" => {
+            let adapters = state.platform.read_network_interfaces().unwrap_or_default();
+            let has_v6 = adapters
+                .iter()
+                .filter(|a| a.interface_type != "Loopback" && a.oper_status == "Up")
+                .flat_map(|a| a.ipv6_addresses.iter())
+                .any(|ip| is_global_ipv6(ip))
+                || android_snap
+                    .as_ref()
+                    .map(|s| s.link_addresses.iter().any(|ip| is_global_ipv6(ip)))
+                    .unwrap_or(false);
+            let ds = run_dual_stack_tcp_probe(has_v6, Duration::from_millis(1200));
+            let st = if ds.happy_eyeballs_masking_suspected {
+                "warn"
+            } else if ds.ipv4_ok {
+                "ok"
+            } else {
+                "err"
+            };
+            let summary = format!(
+                "IPv4 (1.1.1.1:443): {} | IPv6: {} (global IPv6 assigned={})",
+                ds.ipv4_latency_ms
+                    .map(|m| format!("{m} ms"))
+                    .unwrap_or_else(|| "Failed".into()),
+                ds.ipv6_latency_ms
+                    .map(|m| format!("{m} ms"))
+                    .unwrap_or_else(|| if has_v6 { "Failed (blackhole)".into() } else { "Not assigned".into() }),
+                has_v6
+            );
+            (
+                st.into(),
+                "1.1.1.1 / 2606:4700:4700::1111".into(),
+                summary,
+                serde_json::to_value(&ds).unwrap_or_default(),
+            )
+        }
+        "pmtud" => {
+            if env.platform != sondakit_core::PlatformKind::Windows {
+                (
+                    "warn".into(),
+                    "1.1.1.1".into(),
+                    "Binary ICMP Don't-Fragment MTU finder requires Windows IcmpSendEcho (restricted in Android sandbox).".into(),
+                    serde_json::json!({ "supported": false }),
+                )
+            } else {
+                let pmtud = binary_search_path_mtu(1500, |payload| {
+                    state
+                        .platform
+                        .send_icmp_df_probe(Ipv4Addr::new(1, 1, 1, 1), payload, Duration::from_millis(600))
+                        .unwrap_or(false)
+                });
+                let st = if matches!(
+                    pmtud.status,
+                    DiagnosisStatus::Confirmed | DiagnosisStatus::Indeterminate
+                ) {
+                    "warn"
+                } else {
+                    "ok"
+                };
+                (
+                    st.into(),
+                    "1.1.1.1".into(),
+                    pmtud.detail.clone(),
+                    serde_json::to_value(&pmtud).unwrap_or_default(),
+                )
+            }
+        }
+        "dns_compare" => {
+            let domain = if target_clean.is_empty() {
+                "cloudflare.com".to_string()
+            } else {
+                target_clean.clone()
+            };
+            let timeout = Duration::from_millis(1200);
+            let adapters = state.platform.read_network_interfaces().unwrap_or_default();
+            let sys_v4 = adapters
+                .iter()
+                .filter(|a| a.interface_type != "Loopback" && a.oper_status == "Up")
+                .flat_map(|a| a.dns_servers.iter())
+                .find_map(|s| s.parse::<Ipv4Addr>().ok());
+            let pub_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+            let pub_a = query_dns_udp(pub_addr, &domain, DNS_TYPE_A, timeout);
+            let pub_https = query_dns_udp(pub_addr, &domain, DNS_TYPE_HTTPS, timeout);
+            let pub_merged = pub_a.map(|mut r| {
+                if let Some(h) = pub_https {
+                    r.has_https_record = r.has_https_record || h.has_https_record;
+                }
+                r
+            });
+            let (sys_label, sys_a, canary) = if let Some(ip) = sys_v4 {
+                let addr = SocketAddr::new(IpAddr::V4(ip), 53);
+                let a = query_dns_udp(addr, &domain, DNS_TYPE_A, timeout);
+                let c = query_dns_udp(addr, "use-application-dns.net", DNS_TYPE_A, timeout)
+                    .map(|r| r.rcode == 3)
+                    .unwrap_or(false);
+                (ip.to_string(), a, c)
+            } else {
+                ("none".into(), None, false)
+            };
+            let cmp = evaluate_dns_comparison(&domain, &sys_label, sys_a.as_ref(), pub_merged.as_ref(), canary);
+            let st = match cmp.status {
+                DiagnosisStatus::Confirmed => "warn",
+                DiagnosisStatus::Indeterminate => "err",
+                _ => "ok",
+            };
+            (
+                st.into(),
+                domain,
+                cmp.detail.clone(),
+                serde_json::to_value(&cmp).unwrap_or_default(),
+            )
+        }
+        "connection_quality" => {
+            let target_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+            let q = run_connection_quality_probe(target_addr, 6, Duration::from_millis(1000));
+            let st = if q.packet_loss_pct >= 20.0 {
+                "err"
+            } else if q.packet_loss_pct > 0.0 || q.jitter_ms.unwrap_or(0.0) > 25.0 {
+                "warn"
+            } else {
+                "ok"
+            };
+            let summary = format!(
+                "Avg {:.1} ms (min {:.1}, max {:.1}), jitter {:.1} ms, loss {:.0}% — {}",
+                q.avg_ms.unwrap_or(0.0),
+                q.min_ms.unwrap_or(0.0),
+                q.max_ms.unwrap_or(0.0),
+                q.jitter_ms.unwrap_or(0.0),
+                q.packet_loss_pct,
+                q.caveat
+            );
+            (
+                st.into(),
+                "1.1.1.1:443".into(),
+                summary,
+                serde_json::to_value(&q).unwrap_or_default(),
+            )
+        }
+        "wol" => {
+            let mac = if target_clean.is_empty() {
+                return Err("Please enter a target MAC address (e.g. AA:BB:CC:DD:EE:FF).".into());
+            } else {
+                target_clean.clone()
+            };
+            let msg = send_wol_magic_packet(&mac)?;
+            ("ok".into(), mac, msg.clone(), serde_json::json!({ "message": msg }))
+        }
+        "hosts_path_smb" => {
+            let hosts_path = if cfg!(target_os = "windows") {
+                r"C:\Windows\System32\drivers\etc\hosts"
+            } else {
+                "/etc/hosts"
+            };
+            let hosts_content = std::fs::read_to_string(hosts_path).unwrap_or_default();
+            let overrides = parse_hosts_overrides(&hosts_content);
+            let path_val = std::env::var("PATH").unwrap_or_default();
+            let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
+            let path_audit = audit_path_entries(&path_val, sep, |p| std::path::Path::new(p).exists());
+            let smb_result = if !target_clean.is_empty() {
+                Some(check_smb_445(&target_clean, Duration::from_millis(1000))?)
+            } else {
+                None
+            };
+            let has_warn = !overrides.is_empty()
+                || !path_audit.missing_directories.is_empty()
+                || matches!(smb_result, Some((false, _)));
+            let mut summary = format!(
+                "hosts overrides: {} | PATH entries: {} ({} duplicates, {} missing)",
+                overrides.len(),
+                path_audit.total_entries,
+                path_audit.duplicate_entries.len(),
+                path_audit.missing_directories.len()
+            );
+            if let Some((_, ref smb_msg)) = smb_result {
+                summary.push_str(&format!(" | {smb_msg}"));
+            }
+            (
+                if has_warn { "warn" } else { "ok" }.into(),
+                if target_clean.is_empty() {
+                    "Local hosts & PATH".into()
+                } else {
+                    target_clean.clone()
+                },
+                summary,
+                serde_json::json!({
+                    "hostsOverrides": overrides,
+                    "pathAudit": path_audit,
+                    "smbCheck": smb_result.map(|(ok, msg)| serde_json::json!({ "reachable": ok, "message": msg }))
+                }),
+            )
+        }
+        "ports_pid" => {
+            let adapters = state.platform.read_network_interfaces().unwrap_or_default();
+            match state
+                .platform
+                .collect_network_diagnostics(env.management_mode, &[], &adapters)
+            {
+                Ok(snap) => {
+                    let v = evaluate_tcp_sockets(&snap.tcp_sockets, snap.ephemeral_port_range);
+                    let st = if v.status == DiagnosisStatus::Confirmed { "warn" } else { "ok" };
+                    let top_preview: Vec<_> = snap.tcp_sockets.iter().take(25).collect();
+                    (
+                        st.into(),
+                        "Local TCP table".into(),
+                        v.detail.clone(),
+                        serde_json::json!({
+                            "verdict": v,
+                            "sampleSockets": top_preview
+                        }),
+                    )
+                }
+                Err(e) => (
+                    "warn".into(),
+                    "Local TCP table".into(),
+                    format!("Per-PID TCP socket table unavailable on this platform: {e}"),
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        "pending_reboot" => {
+            let pr = state
+                .platform
+                .read_pending_reboot()
+                .map_err(|e| e.to_string())?;
+            let sys = state.platform.collect_system_hw_diagnostics(&[]).ok();
+            let st = if pr.pending { "warn" } else { "ok" };
+            let summary = if !pr.supported {
+                "Windows 5-source Pending Reboot check is Windows-only.".into()
+            } else if pr.pending {
+                format!(
+                    "Pending reboot detected ({} of 5 sources): {}",
+                    pr.sources_triggered.len(),
+                    pr.sources_triggered.join(", ")
+                )
+            } else {
+                "No pending Windows reboot flags (0 of 5 sources triggered).".into()
+            };
+            (
+                st.into(),
+                "Local OS".into(),
+                summary,
+                serde_json::json!({
+                    "pendingReboot": pr,
+                    "diskFreeGb": sys.as_ref().map(|s| s.disk_and_wu.system_drive_free_gb),
+                    "diskTotalGb": sys.as_ref().map(|s| s.disk_and_wu.system_drive_total_gb),
+                }),
+            )
+        }
+        other => return Err(format!("Unknown toolbox tool: '{other}'")),
+    };
+
+    let record = ToolRunRecord {
+        id: Uuid::new_v4().to_string(),
+        created_at: Utc::now(),
+        tool_id,
+        target: target_used,
+        status,
+        summary,
+        details_json: serde_json::to_string_pretty(&details_val).unwrap_or_else(|_| "{}".into()),
+    };
+
+    if let Ok(store) = state.store.lock() {
+        let _ = store.save_tool_run(&record);
+    }
+
+    Ok(record)
+}
+
+#[tauri::command]
+fn list_tool_runs(limit: usize, state: State<'_, AppState>) -> Result<Vec<ToolRunRecord>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .list_tool_runs(limit.clamp(1, 50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_storage_state(state: State<'_, AppState>) -> Result<StorageStatePayload, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let theme = store
@@ -3367,6 +3696,7 @@ fn get_storage_state(state: State<'_, AppState>) -> Result<StorageStatePayload, 
         .list_recent_snapshots(10)
         .map_err(|e| e.to_string())?;
     let runs = store.list_cascade_runs(20).map_err(|e| e.to_string())?;
+    let tool_runs = store.list_tool_runs(20).map_err(|e| e.to_string())?;
     let audit_log = store.list_recent_audit(25).map_err(|e| e.to_string())?;
     let rollback_entries = store.list_rollback_entries().map_err(|e| e.to_string())?;
 
@@ -3378,6 +3708,7 @@ fn get_storage_state(state: State<'_, AppState>) -> Result<StorageStatePayload, 
         demo_repair_profile,
         snapshots,
         runs,
+        tool_runs,
         audit_log,
         rollback_entries,
     })
@@ -3462,6 +3793,8 @@ pub fn run() {
             discover_android_ipp_printers,
             probe_printer_by_ip,
             send_printer_raw_test_page,
+            run_toolbox_tool,
+            list_tool_runs,
             toggle_android_foreground_service,
             get_storage_state,
             save_ui_preference,

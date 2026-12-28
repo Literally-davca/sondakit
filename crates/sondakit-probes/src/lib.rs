@@ -10,6 +10,7 @@ pub mod ntp;
 pub mod pmtud;
 pub mod printer;
 pub mod system_hw;
+pub mod toolbox;
 
 /// Declarative descriptor for a probe registered in the Sondakit catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]

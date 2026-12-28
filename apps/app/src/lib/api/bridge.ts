@@ -289,6 +289,16 @@ export interface RepairExecutionOutcome {
   rollbackEntry: RollbackEntry | null;
 }
 
+export interface ToolRunRecord {
+  id: string;
+  createdAt: string;
+  toolId: string;
+  target: string;
+  status: string;
+  summary: string;
+  detailsJson: string;
+}
+
 export interface StorageStatePayload {
   theme: string;
   viewMode: string;
@@ -297,6 +307,7 @@ export interface StorageStatePayload {
   demoRepairProfile: string;
   snapshots: StoredSnapshotSummary[];
   runs: StoredRunSummary[];
+  toolRuns?: ToolRunRecord[];
   auditLog: AuditRecord[];
   rollbackEntries: RollbackEntry[];
 }
@@ -318,6 +329,7 @@ export function isTauriRuntime(): boolean {
 
 // Stateful in-memory preview fallback for browser / Vitest verification
 const previewRuns: CascadeRun[] = [];
+const previewToolRuns: ToolRunRecord[] = [];
 const previewAudit: AuditRecord[] = [];
 const previewRollbacks: RollbackEntry[] = [];
 let previewProfile = 'baseline';
@@ -954,6 +966,23 @@ export async function revertRollbackEntry(rollbackId: string): Promise<RepairExe
   return invoke<RepairExecutionOutcome>('revert_rollback_entry', { rollbackId });
 }
 
+export async function runToolboxTool(toolId: string, target: string): Promise<ToolRunRecord> {
+  if (!isTauriRuntime()) {
+    const rec: ToolRunRecord = {
+      id: `tool-${previewToolRuns.length + 1}`,
+      createdAt: new Date().toISOString(),
+      toolId,
+      target: target || '1.1.1.1',
+      status: 'ok',
+      summary: `Preview completed ${toolId} (${target || 'default target'}) cleanly.`,
+      detailsJson: JSON.stringify({ toolId, target: target || 'default', mode: 'preview' }, null, 2),
+    };
+    previewToolRuns.unshift(rec);
+    return rec;
+  }
+  return invoke<ToolRunRecord>('run_toolbox_tool', { toolId, target: target || null });
+}
+
 export async function runPhase1SpikeReads(): Promise<Phase1SpikePayload> {
   if (!isTauriRuntime()) {
     return {
@@ -1050,6 +1079,7 @@ export async function fetchStorageState(): Promise<StorageStatePayload> {
         confirmedCount: r.summary.confirmed,
         skippedPhases: r.summary.skippedPhases,
       })),
+      toolRuns: [...previewToolRuns],
       auditLog: [...previewAudit],
       rollbackEntries: [...previewRollbacks],
     };

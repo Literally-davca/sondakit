@@ -4,6 +4,7 @@
   import CustomSelect, { type SelectOption } from './lib/components/CustomSelect.svelte';
   import FindingCard from './lib/components/FindingCard.svelte';
   import Icon, { type IconName } from './lib/components/Icon.svelte';
+  import ToolboxView from './lib/components/ToolboxView.svelte';
   import { t, type TranslationKey } from './lib/i18n';
   import {
     diffDiagnosticRuns,
@@ -795,6 +796,14 @@
               <span>{t('spike.runChecks')}</span>
             </button>
           </div>
+
+          <ToolboxView
+            advanced={viewMode === 'advanced'}
+            recentToolRuns={storage?.toolRuns ?? []}
+            onToolCompleted={() => void refreshAll()}
+          />
+
+          <div class="sk-subhead" style="margin-top: 20px;">{t('spike.sectionTitle')}</div>
 
           {#if spike}
             <div class="sk-row-list">

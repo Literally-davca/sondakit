@@ -45,6 +45,18 @@ pub struct StoredRunSummary {
     pub skipped_phases: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolRunRecord {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub tool_id: String,
+    pub target: String,
+    pub status: String, // "ok" | "warn" | "err"
+    pub summary: String,
+    pub details_json: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoragePaths {
     pub mode: StorageMode,
@@ -158,7 +170,16 @@ impl LocalStore {
                 root_cause_probe_id TEXT,
                 payload_json TEXT NOT NULL
             );
-            INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2');
+            CREATE TABLE IF NOT EXISTS tool_runs (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                tool_id TEXT NOT NULL,
+                target TEXT NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                details_json TEXT NOT NULL
+            );
+            INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '3');
             ",
         )?;
         Ok(())
@@ -476,6 +497,60 @@ impl LocalStore {
         Ok(out)
     }
 
+    pub fn save_tool_run(&self, record: &ToolRunRecord) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO tool_runs (id, created_at, tool_id, target, status, summary, details_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                record.id,
+                record.created_at.to_rfc3339(),
+                record.tool_id,
+                record.target,
+                record.status,
+                record.summary,
+                record.details_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tool_runs(&self, limit: usize) -> Result<Vec<ToolRunRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at, tool_id, target, status, summary, details_json
+             FROM tool_runs
+             ORDER BY created_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ts, tool_id, target, status, summary, details_json) = row?;
+            let created_at = DateTime::parse_from_rfc3339(&ts)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push(ToolRunRecord {
+                id,
+                created_at,
+                tool_id,
+                target,
+                status,
+                summary,
+                details_json,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn diff_stored_runs(
         &self,
         older_id: &str,
@@ -614,5 +689,18 @@ mod tests {
         let diff = store.diff_stored_runs(&run1.id, &run2.id).unwrap().unwrap();
         assert_eq!(diff.new_findings.len(), 1);
         assert_eq!(diff.new_findings[0].probe_id, "phase1.link.interface_state");
+
+        // Save and list standalone Toolbox run history
+        let tr = ToolRunRecord {
+            id: Uuid::new_v4().to_string(),
+            created_at: Utc::now(),
+            tool_id: "connection_quality".into(),
+            target: "1.1.1.1:443".into(),
+            status: "ok".into(),
+            summary: "Avg 14.2 ms, jitter 1.1 ms, 0% loss".into(),
+            details_json: "{}".into(),
+        };
+        store.save_tool_run(&tr).unwrap();
+        assert_eq!(store.list_tool_runs(10).unwrap().len(), 1);
     }
 }
