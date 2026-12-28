@@ -91,6 +91,20 @@ pub struct SettingsPanelResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ShareReportRequest {
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareReportResponse {
+    pub shared: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ForegroundServiceRequest {
     pub active: bool,
     pub label: Option<String>,
@@ -176,6 +190,27 @@ impl<R: Runtime> SondakitAndroid<R> {
                 opened: false,
                 action_used: format!("desktop_noop:{panel}"),
                 note: "Android Settings.Panel is only available on Android devices.".to_string(),
+            })
+        }
+    }
+
+    pub fn share_report_text(
+        &self,
+        title: String,
+        content: String,
+    ) -> Result<ShareReportResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.0
+                .run_mobile_plugin("shareReportText", ShareReportRequest { title, content })
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (title, content);
+            Ok(ShareReportResponse {
+                shared: false,
+                note: "Android system share sheet is only available on Android devices.".into(),
             })
         }
     }

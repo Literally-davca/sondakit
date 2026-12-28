@@ -4,6 +4,7 @@
   import CustomSelect, { type SelectOption } from './lib/components/CustomSelect.svelte';
   import FindingCard from './lib/components/FindingCard.svelte';
   import Icon, { type IconName } from './lib/components/Icon.svelte';
+  import ReportPanel from './lib/components/ReportPanel.svelte';
   import ToolboxView from './lib/components/ToolboxView.svelte';
   import { t, type TranslationKey } from './lib/i18n';
   import {
@@ -46,6 +47,7 @@
   let spike = $state<Phase1SpikePayload | null>(null);
   let storage = $state<StorageStatePayload | null>(null);
   let activeRun = $state<CascadeRun | null>(null);
+  let importedReadOnly = $state(false);
   let selectedRunSource = $state<RunMode>('full_cascade');
   let showAllProbes = $state(false);
 
@@ -271,6 +273,7 @@
     try {
       const run = await runCascade(mode, domain);
       activeRun = run;
+      importedReadOnly = false;
       activeTab = 'cascade';
       const storageRes = await fetchStorageState();
       storage = storageRes;
@@ -289,6 +292,7 @@
     const loaded = await getDiagnosticRun(id);
     if (loaded) {
       activeRun = loaded;
+      importedReadOnly = false;
       activeTab = 'cascade';
     }
   }
@@ -750,6 +754,25 @@
             </div>
 
             <!-- Vertical Phases 0-5 Timeline -->
+            {#if importedReadOnly}
+              <div class="sk-banner info" data-testid="imported-readonly-banner">
+                <Icon name="verified_user" size={18} />
+                <div class="sk-row-main">
+                  <strong>{t('report.importedBannerTitle')}</strong>
+                  <p class="sk-banner-sub">{t('report.importedBannerDesc')}</p>
+                </div>
+                <button
+                  type="button"
+                  class="sk-pill-btn subtle"
+                  onclick={() => {
+                    importedReadOnly = false;
+                    activeRun = null;
+                  }}
+                >
+                  <span>{t('report.exitReadOnly')}</span>
+                </button>
+              </div>
+            {/if}
             <div class="sk-timeline" data-testid="cascade-timeline">
               {#each activeRun.phases as phase, idx (phase.phase)}
                 <div class="sk-phase-node" data-testid={`phase-${idx}`}>
@@ -770,6 +793,7 @@
                       <FindingCard
                         result={res}
                         advanced={viewMode === 'advanced'}
+                        readOnly={importedReadOnly}
                         onRepairCompleted={() => void refreshAll()}
                       />
                     {/each}
@@ -1002,6 +1026,20 @@
           {/if}
         </section>
       {:else if activeTab === 'log'}
+        <!-- Report Export & Read-Only Technician Import -->
+        <section class="sk-section">
+          <ReportPanel
+            selectedRunId={activeRun?.id ?? storage?.runs[0]?.id ?? ''}
+            platform={env?.platform ?? 'windows'}
+            onImportedRun={(run) => {
+              activeRun = run;
+              importedReadOnly = true;
+              showAllProbes = true;
+              activeTab = 'cascade';
+            }}
+          />
+        </section>
+
         <!-- Rollback Center -->
         <section class="sk-section">
           <h1 class="sk-section-title">{t('log.rollbackTitle')}</h1>

@@ -289,6 +289,36 @@ export interface RepairExecutionOutcome {
   rollbackEntry: RollbackEntry | null;
 }
 
+export interface AnonymizeOptions {
+  redactUsernames: boolean;
+  redactFilePaths: boolean;
+  redactSerialNumbers: boolean;
+  redactPublicIps: boolean;
+  redactWifiIdentifiers: boolean;
+}
+
+export interface ReportBundle {
+  schemaVersion: string;
+  appName: string;
+  appVersion: string;
+  generatedAt: string;
+  readOnlyImport: boolean;
+  anonymization: AnonymizeOptions;
+  run: CascadeRun;
+}
+
+export interface RenderedReportExport {
+  bundle: ReportBundle;
+  jsonContent: string;
+  htmlContent: string;
+  suggestedBasename: string;
+}
+
+export interface ShareReportResponse {
+  shared: boolean;
+  note: string;
+}
+
 export interface ToolRunRecord {
   id: string;
   createdAt: string;
@@ -964,6 +994,77 @@ export async function revertRollbackEntry(rollbackId: string): Promise<RepairExe
     };
   }
   return invoke<RepairExecutionOutcome>('revert_rollback_entry', { rollbackId });
+}
+
+export async function generateReportPreview(
+  runId: string,
+  options: AnonymizeOptions,
+): Promise<RenderedReportExport> {
+  if (!isTauriRuntime()) {
+    const run = previewRuns.find((r) => r.id === runId) ?? buildPreviewRun('demo_healthy', 'all');
+    const cleanRun: CascadeRun = JSON.parse(JSON.stringify(run));
+    if (options.redactUsernames) {
+      cleanRun.environment.hostnameRedacted = '<REDACTED-HOST>';
+    }
+    if (options.redactFilePaths) {
+      cleanRun.environment.dataDirectory = '<REDACTED-PATH>';
+    }
+    const bundle: ReportBundle = {
+      schemaVersion: 'sondakit.report.v1',
+      appName: 'Sondakit',
+      appVersion: '0.1.0',
+      generatedAt: new Date().toISOString(),
+      readOnlyImport: false,
+      anonymization: options,
+      run: cleanRun,
+    };
+    const jsonContent = JSON.stringify(bundle, null, 2);
+    const htmlContent = `<!doctype html><html><body><h1>Sondakit Report (Preview)</h1><pre>${jsonContent.replace(/</g, '&lt;')}</pre></body></html>`;
+    return {
+      bundle,
+      jsonContent,
+      htmlContent,
+      suggestedBasename: `sondakit-report-preview`,
+    };
+  }
+  return invoke<RenderedReportExport>('generate_report_preview', { runId, options });
+}
+
+export async function saveReportFiles(
+  runId: string,
+  options: AnonymizeOptions,
+): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return ['./data/reports/sondakit-report-preview.html', './data/reports/sondakit-report-preview.json'];
+  }
+  return invoke<string[]>('save_report_files', { runId, options });
+}
+
+export async function importTechnicianReport(jsonContent: string): Promise<ReportBundle> {
+  if (!isTauriRuntime()) {
+    const parsed = JSON.parse(jsonContent) as ReportBundle;
+    if (parsed.schemaVersion !== 'sondakit.report.v1') {
+      throw new Error(`Unsupported report schema: ${parsed.schemaVersion}`);
+    }
+    parsed.readOnlyImport = true;
+    for (const ph of parsed.run.phases) {
+      for (const r of ph.results) {
+        r.repair = null;
+      }
+    }
+    return parsed;
+  }
+  return invoke<ReportBundle>('import_technician_report', { jsonContent });
+}
+
+export async function shareReportAndroid(
+  title: string,
+  content: string,
+): Promise<ShareReportResponse> {
+  if (!isTauriRuntime()) {
+    return { shared: false, note: 'Android share sheet is available on Android devices.' };
+  }
+  return invoke<ShareReportResponse>('share_report_android', { title, content });
 }
 
 export async function runToolboxTool(toolId: string, target: string): Promise<ToolRunRecord> {

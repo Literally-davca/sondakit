@@ -45,6 +45,12 @@ class PermissionRequestArgs {
     var permission: String = "nearby_wifi"
 }
 
+@InvokeArg
+class ShareReportArgs {
+    var title: String = "Sondakit Diagnostic Report"
+    var content: String = ""
+}
+
 @TauriPlugin
 class SondakitAndroidPlugin(private val activity: Activity) : Plugin(activity) {
 
@@ -377,6 +383,28 @@ class SondakitAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 res.put("actionUsed", fallbackAction)
                 res.put("note", "Could not open Android settings: ${e.message}")
             }
+        }
+        invoke.resolve(res)
+    }
+
+    @Command
+    fun shareReportText(invoke: Invoke) {
+        val args = invoke.parseArgs(ShareReportArgs::class.java)
+        val res = JSObject()
+        try {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, args.title)
+                putExtra(Intent.EXTRA_TEXT, args.content)
+            }
+            val chooser = Intent.createChooser(sendIntent, args.title)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            activity.startActivity(chooser)
+            res.put("shared", true)
+            res.put("note", "Opened Android system share sheet.")
+        } catch (e: Throwable) {
+            res.put("shared", false)
+            res.put("note", "Could not open Android share sheet: ${e.message}")
         }
         invoke.resolve(res)
     }

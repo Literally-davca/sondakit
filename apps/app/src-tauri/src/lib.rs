@@ -47,6 +47,10 @@ use sondakit_probes::system_hw::{
     evaluate_fast_startup, evaluate_security_posture, evaluate_slow_boot, evaluate_smart_nvme,
     evaluate_thermal_3_stage, StorageHealthVerdict, WindowsSystemHwSnapshot,
 };
+use sondakit_report::{
+    build_report_export, parse_imported_report, AnonymizeOptions, RenderedReportExport,
+    ReportBundle,
+};
 use sondakit_safety::{
     execute_guarded_repair, execute_guarded_rollback, validate_repair_gate, AuditRecord,
     RepairExecutionOutcome, RollbackEntry,
@@ -58,7 +62,7 @@ use sondakit_storage::{
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_sondakit_android::{
     AndroidEnvironmentSnapshot, AndroidIppDiscoveryResponse, ForegroundServiceResponse,
-    PermissionResponse, SettingsPanelResponse, SondakitAndroidExt,
+    PermissionResponse, SettingsPanelResponse, ShareReportResponse, SondakitAndroidExt,
 };
 use uuid::Uuid;
 
@@ -3670,6 +3674,58 @@ fn run_toolbox_tool(
 }
 
 #[tauri::command]
+fn generate_report_preview(
+    run_id: String,
+    options: AnonymizeOptions,
+    state: State<'_, AppState>,
+) -> Result<RenderedReportExport, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let run = store
+        .get_cascade_run(&run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Diagnostic run not found: {run_id}"))?;
+    Ok(build_report_export(&run, &options, env!("CARGO_PKG_VERSION")))
+}
+
+#[tauri::command]
+fn save_report_files(
+    run_id: String,
+    options: AnonymizeOptions,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let run = store
+        .get_cascade_run(&run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Diagnostic run not found: {run_id}"))?;
+    let rendered = build_report_export(&run, &options, env!("CARGO_PKG_VERSION"));
+    let reports_dir = state.paths.data_dir.join("reports");
+    std::fs::create_dir_all(&reports_dir).map_err(|e| e.to_string())?;
+    let html_path = reports_dir.join(format!("{}.html", rendered.suggested_basename));
+    let json_path = reports_dir.join(format!("{}.json", rendered.suggested_basename));
+    std::fs::write(&html_path, rendered.html_content).map_err(|e| e.to_string())?;
+    std::fs::write(&json_path, rendered.json_content).map_err(|e| e.to_string())?;
+    Ok(vec![
+        html_path.display().to_string(),
+        json_path.display().to_string(),
+    ])
+}
+
+#[tauri::command]
+fn import_technician_report(json_content: String) -> Result<ReportBundle, String> {
+    parse_imported_report(&json_content)
+}
+
+#[tauri::command]
+fn share_report_android(
+    app: AppHandle,
+    title: String,
+    content: String,
+) -> Result<ShareReportResponse, String> {
+    app.sondakit_android().share_report_text(title, content)
+}
+
+#[tauri::command]
 fn list_tool_runs(limit: usize, state: State<'_, AppState>) -> Result<Vec<ToolRunRecord>, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store
@@ -3795,6 +3851,10 @@ pub fn run() {
             send_printer_raw_test_page,
             run_toolbox_tool,
             list_tool_runs,
+            generate_report_preview,
+            save_report_files,
+            import_technician_report,
+            share_report_android,
             toggle_android_foreground_service,
             get_storage_state,
             save_ui_preference,

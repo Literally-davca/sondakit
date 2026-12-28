@@ -10,10 +10,12 @@
   let {
     result,
     advanced = false,
+    readOnly = false,
     onRepairCompleted,
   }: {
     result: ProbeResult;
     advanced?: boolean;
+    readOnly?: boolean;
     onRepairCompleted?: () => void;
   } = $props();
 
@@ -108,7 +110,7 @@
     <div class="sk-remediation">{t(result.remediationKey as TranslationKey)}</div>
   {/if}
 
-  {#if result.repair && result.status === 'DS_CONFIRMED'}
+  {#if result.repair && result.status === 'DS_CONFIRMED' && !readOnly}
     <div class="sk-repair-box">
       <div class="sk-repair-meta">
         <strong>{t(result.repair.titleKey as TranslationKey)}</strong>

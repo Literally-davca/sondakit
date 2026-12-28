@@ -19,6 +19,7 @@ chrono.workspace = true
 uuid.workspace = true
 sondakit-core = { path = "../../../crates/sondakit-core" }
 sondakit-probes = { path = "../../../crates/sondakit-probes" }
+sondakit-report = { path = "../../../crates/sondakit-report" }
 sondakit-safety = { path = "../../../crates/sondakit-safety" }
 sondakit-storage = { path = "../../../crates/sondakit-storage" }
 sondakit-platform = { path = "../../../crates/sondakit-platform" }
