@@ -59,7 +59,7 @@ use sondakit_storage::{
     LocalStore, StoragePaths, StoredRunSummary, StoredSnapshotSummary,
     ToolRunRecord,
 };
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_sondakit_android::{
     AndroidEnvironmentSnapshot, AndroidIppDiscoveryResponse, ForegroundServiceResponse,
     PermissionResponse, SettingsPanelResponse, ShareReportResponse, SondakitAndroidExt,
@@ -2764,7 +2764,10 @@ fn run_cascade(
     let run = match mode {
         RunMode::FullCascade | RunMode::ProblemPicker => {
             let exec = LiveCascadeExecutor::new(state.platform.as_ref(), &env, android_snap.as_ref());
-            let r = engine.run(mode, target_domain, env, &exec);
+            let progress_app = app.clone();
+            let r = engine.run_with_progress(mode, target_domain, env, &exec, &mut |progress| {
+                let _ = progress_app.emit("cascade-progress", progress);
+            });
             if let Ok(mut guard) = state.last_captive_portal_url.lock() {
                 *guard = exec.detected_portal_url();
             }
@@ -2775,7 +2778,10 @@ fn run_cascade(
                 mode: mode.clone(),
                 profile_remediated,
             };
-            engine.run(mode, target_domain, env, &exec)
+            let progress_app = app.clone();
+            engine.run_with_progress(mode, target_domain, env, &exec, &mut |progress| {
+                let _ = progress_app.emit("cascade-progress", progress);
+            })
         }
     };
 

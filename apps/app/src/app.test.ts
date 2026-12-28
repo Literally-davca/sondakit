@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import App from './App.svelte';
@@ -50,6 +50,19 @@ describe('Sondakit Phase 1 & 2 UI, cascade, rollback & regressions', () => {
     expect(screen.getByTestId('finding-phase1.link.interface_state')).toBeTruthy();
   });
 
+  it('shows completed status, phase results, run again and changes since previous run', async () => {
+    render(App);
+    await fireEvent.click(screen.getByRole('button', { name: t('dashboard.startCascade') }));
+    const status = await screen.findByTestId('run-status-bar');
+    expect(status.textContent).toContain(t('cascade.status.completed'));
+    expect(status.textContent).toMatch(/checks in/);
+    expect(screen.getByTestId('phase-result-0').textContent).toContain('No findings');
+    expect(screen.getByRole('button', { name: t('cascade.runAgain') })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: t('cascade.runAgain') }));
+    expect(await screen.findByTestId('run-changes-summary')).toBeTruthy();
+  });
+
   it('applies RR_ROLLBACK guided fix and reverts it via Rollback Center', async () => {
     render(App);
 
@@ -94,6 +107,9 @@ describe('Sondakit Phase 1 & 2 UI, cascade, rollback & regressions', () => {
     await fireEvent.click(cascadeSourceTrigger);
     await fireEvent.click(screen.getByRole('option', { name: t('dashboard.source.worsening') }));
     await fireEvent.click(screen.getByRole('button', { name: t('dashboard.startCascade') }));
+    await waitFor(() =>
+      expect(screen.getByTestId('run-status-bar').textContent).toContain('3 findings'),
+    );
 
     // Open History & Rollback -> Compare snapshots
     const logNav = screen.getAllByRole('button', { name: t('nav.log') })[0];

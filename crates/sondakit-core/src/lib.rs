@@ -309,6 +309,18 @@ pub struct RunSummaryCounts {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CascadeProgress {
+    pub completed_checks: usize,
+    pub total_checks: usize,
+    pub phase: CascadePhase,
+    pub label_key: String,
+    pub probe_id: String,
+    pub elapsed_ms: u64,
+    pub estimated_remaining_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CascadeRun {
     pub id: String,
     pub started_at: DateTime<Utc>,

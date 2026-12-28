@@ -16,8 +16,17 @@ export function setLocale(locale: Locale): void {
   activeLocale = locale;
 }
 
-export function t(key: TranslationKey): string {
-  return dictionaries[activeLocale][key] ?? key;
+export function t(
+  key: TranslationKey,
+  params?: Record<string, string | number>,
+): string {
+  let text = dictionaries[activeLocale][key] ?? key;
+  if (params) {
+    for (const [name, value] of Object.entries(params)) {
+      text = text.replaceAll(`{${name}}`, String(value));
+    }
+  }
+  return text;
 }
 
 export { type TranslationKey };

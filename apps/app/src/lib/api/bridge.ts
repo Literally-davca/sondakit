@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
 export type PlatformKind = 'windows' | 'android' | 'mac_os' | 'linux';
 export type DiagnosisStatus = 'DS_CONFIRMED' | 'DS_REJECTED' | 'DS_INDETERMINATE' | 'DS_PASSTHROUGH';
@@ -115,6 +116,16 @@ export interface CascadeRun {
   phases: PhaseExecution[];
   rootCauseProbeId: string | null;
   summary: RunSummaryCounts;
+}
+
+export interface CascadeProgress {
+  completedChecks: number;
+  totalChecks: number;
+  phase: CascadePhase;
+  labelKey: string;
+  probeId: string;
+  elapsedMs: number;
+  estimatedRemainingMs: number;
 }
 
 export interface StoredRunSummary {
@@ -838,11 +849,44 @@ export async function fetchEnvironmentContext(): Promise<EnvironmentContext> {
   return invoke<EnvironmentContext>('get_environment_context');
 }
 
-export async function runCascade(mode: RunMode, targetDomain: ProblemDomain): Promise<CascadeRun> {
+export async function runCascade(
+  mode: RunMode,
+  targetDomain: ProblemDomain,
+  onProgress?: (progress: CascadeProgress) => void,
+): Promise<CascadeRun> {
   if (!isTauriRuntime()) {
-    return buildPreviewRun(mode, targetDomain);
+    const started = Date.now();
+    const run = buildPreviewRun(mode, targetDomain);
+    const results = run.phases.flatMap((phase) =>
+      phase.results.map((result) => ({ phase, result })),
+    );
+    for (const [index, item] of results.entries()) {
+      const elapsedMs = Date.now() - started;
+      onProgress?.({
+        completedChecks: index + 1,
+        totalChecks: results.length,
+        phase: item.phase.phase,
+        labelKey: item.phase.labelKey,
+        probeId: item.result.probeId,
+        elapsedMs,
+        estimatedRemainingMs:
+          results.length > index + 1
+            ? Math.round((elapsedMs / (index + 1)) * (results.length - index - 1))
+            : 0,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 45));
+    }
+    run.completedAt = new Date().toISOString();
+    return run;
   }
-  return invoke<CascadeRun>('run_cascade', { mode, targetDomain });
+  const unlisten = onProgress
+    ? await listen<CascadeProgress>('cascade-progress', (event) => onProgress(event.payload))
+    : null;
+  try {
+    return await invoke<CascadeRun>('run_cascade', { mode, targetDomain });
+  } finally {
+    unlisten?.();
+  }
 }
 
 export async function getDiagnosticRun(id: string): Promise<CascadeRun | null> {

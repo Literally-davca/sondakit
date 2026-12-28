@@ -25,6 +25,7 @@
     runUacSpikeAction,
     saveUiPreference,
     toggleAndroidForegroundService,
+    type CascadeProgress,
     type CascadeRun,
     type EnvironmentContext,
     type Phase1SpikePayload,
@@ -46,6 +47,12 @@
   let viewMode = $state<ViewMode>('simple');
   let loading = $state(true);
   let cascadeBusy = $state(false);
+  let cascadeProgress = $state<CascadeProgress | null>(null);
+  let cascadeStartedAt = $state<number | null>(null);
+  let cascadeElapsedMs = $state(0);
+  let lastRunMode = $state<RunMode>('full_cascade');
+  let lastRunDomain = $state<ProblemDomain>('all');
+  let completionToast = $state<string | null>(null);
   let errorMessage = $state<string | null>(null);
 
   let env = $state<EnvironmentContext | null>(null);
@@ -230,6 +237,7 @@
       if (storageRes.runs.length >= 2) {
         if (!diffNewerId) diffNewerId = storageRes.runs[0].id;
         if (!diffOlderId) diffOlderId = storageRes.runs[1].id;
+        activeDiff = await diffDiagnosticRuns(diffOlderId, diffNewerId);
       }
 
       if (!('__TAURI_INTERNALS__' in window)) {
@@ -275,23 +283,54 @@
   }
 
   async function triggerCascade(mode: RunMode, domain: ProblemDomain) {
+    if (cascadeBusy) return;
     cascadeBusy = true;
+    cascadeProgress = null;
+    cascadeStartedAt = Date.now();
+    cascadeElapsedMs = 0;
+    completionToast = null;
+    lastRunMode = mode;
+    lastRunDomain = domain;
     errorMessage = null;
+    const startedOnTab = activeTab;
+    const timer = window.setInterval(() => {
+      if (cascadeStartedAt) cascadeElapsedMs = Date.now() - cascadeStartedAt;
+    }, 100);
     try {
-      const run = await runCascade(mode, domain);
+      const run = await runCascade(mode, domain, (progress) => {
+        cascadeProgress = progress;
+        cascadeElapsedMs = progress.elapsedMs;
+      });
       activeRun = run;
       importedReadOnly = false;
-      activeTab = 'cascade';
       const storageRes = await fetchStorageState();
       storage = storageRes;
       if (storageRes.runs.length >= 2) {
         diffNewerId = storageRes.runs[0].id;
         diffOlderId = storageRes.runs[1].id;
+        activeDiff = await diffDiagnosticRuns(diffOlderId, diffNewerId);
+      } else {
+        activeDiff = null;
+      }
+      const summary = runSummarySentence(run);
+      if (document.hidden || activeTab !== startedOnTab) {
+        completionToast = summary;
+      }
+      if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+        new Notification(t('cascade.notification.title'), {
+          body: t('cascade.notification.body', { summary }),
+        });
+      }
+      if (activeTab === startedOnTab) {
+        activeTab = 'cascade';
       }
     } catch (err) {
       errorMessage = String(err);
     } finally {
+      window.clearInterval(timer);
       cascadeBusy = false;
+      cascadeProgress = null;
+      cascadeStartedAt = null;
     }
   }
 
@@ -419,6 +458,44 @@
     return 'pending';
   }
 
+  function formatDuration(ms: number): string {
+    if (!Number.isFinite(ms) || ms < 0) return '0 s';
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    return `${(ms / 1000).toFixed(1)} s`;
+  }
+
+  function runCheckCount(run: CascadeRun): number {
+    return run.phases.reduce((sum, phase) => sum + phase.results.length, 0);
+  }
+
+  function runDurationMs(run: CascadeRun): number {
+    const byClock = Date.parse(run.completedAt) - Date.parse(run.startedAt);
+    const byProbes = run.phases.reduce(
+      (sum, phase) => sum + phase.results.reduce((inner, result) => inner + result.durationMs, 0),
+      0,
+    );
+    return Math.max(byClock || 0, byProbes);
+  }
+
+  function runSummarySentence(run: CascadeRun): string {
+    const headline =
+      run.summary.confirmed === 0
+        ? t('cascade.status.allOk')
+        : t('cascade.status.findings', { count: run.summary.confirmed });
+    return `${headline} · ${t('cascade.status.summary', {
+      checks: runCheckCount(run),
+      duration: formatDuration(runDurationMs(run)),
+    })}`;
+  }
+
+  function phaseFindingCount(phase: CascadeRun['phases'][number]): number {
+    return phase.results.filter((result) => result.status === 'DS_CONFIRMED').length;
+  }
+
+  function phaseDurationMs(phase: CascadeRun['phases'][number]): number {
+    return phase.results.reduce((sum, result) => sum + result.durationMs, 0);
+  }
+
   function formatTime(iso: string): string {
     try {
       return new Date(iso).toLocaleString();
@@ -441,6 +518,47 @@
 </script>
 
 <svelte:window onkeydown={onGlobalKeyDown} onclick={onWindowClick} />
+
+
+{#snippet runStatusBar(run: CascadeRun)}
+  <div
+    class={['sk-run-status', { ok: run.summary.confirmed === 0, warn: run.summary.confirmed > 0 }]}
+    data-testid="run-status-bar"
+    role="status"
+  >
+    <span class="sk-run-status-icon">
+      <Icon name={run.summary.confirmed === 0 ? 'check_circle' : 'warning'} size={24} />
+    </span>
+    <div class="sk-row-main">
+      <strong>{t('cascade.status.completed')} · {runSummarySentence(run)}</strong>
+      <div class="sk-banner-sub">
+        {t('cascade.status.finishedAt', { time: formatShortTime(run.completedAt) })} ·
+        {t('cascade.summary.rejected')}: {run.summary.rejected} ·
+        {t('cascade.summary.indeterminate')}: {run.summary.indeterminate} ·
+        {t('cascade.summary.skipped')}: {run.summary.skippedPhases}
+      </div>
+      {#if activeDiff && storage && storage.runs[0]?.id === run.id}
+        <div class="sk-banner-sub" data-testid="run-changes-summary">
+          {t('cascade.changes.title')}:
+          {t('cascade.changes.new', { count: activeDiff.newFindings.length })} ·
+          {t('cascade.changes.resolved', { count: activeDiff.resolvedFindings.length })} ·
+          {t('cascade.changes.unchanged', { count: activeDiff.unchangedFindings.length })}
+        </div>
+      {:else if storage && storage.runs.length < 2}
+        <div class="sk-banner-sub">{t('cascade.changes.first')}</div>
+      {/if}
+    </div>
+    <button
+      type="button"
+      class="sk-pill-btn subtle"
+      disabled={cascadeBusy}
+      onclick={() => void triggerCascade(lastRunMode, lastRunDomain)}
+    >
+      <Icon name="refresh" size={16} />
+      <span>{t('cascade.runAgain')}</span>
+    </button>
+  </div>
+{/snippet}
 
 <div class="sk-shell">
   <!-- Desktop 64px Icon Rail (no sidebar list) -->
@@ -549,6 +667,59 @@
 
     <!-- Single Main White/Elevated Panel (radius ~24px) -->
     <main class="sk-panel">
+
+      {#if cascadeBusy}
+        <div class="sk-progress" data-testid="cascade-progress" role="status" aria-live="polite">
+          <div class="sk-progress-head">
+            <strong>{t('cascade.progress.running')}</strong>
+            <span>
+              {cascadeProgress?.completedChecks ?? 0} / {cascadeProgress?.totalChecks ?? '…'}
+              {t('cascade.progress.checks')}
+            </span>
+          </div>
+          <div
+            class="sk-progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax={cascadeProgress?.totalChecks ?? 0}
+            aria-valuenow={cascadeProgress?.completedChecks ?? 0}
+          >
+            <div
+              class="sk-progress-fill"
+              style={`width: ${cascadeProgress && cascadeProgress.totalChecks > 0 ? Math.round((cascadeProgress.completedChecks / cascadeProgress.totalChecks) * 100) : 4}%`}
+            ></div>
+          </div>
+          <div class="sk-progress-meta">
+            <span>
+              {t('cascade.progress.currentPhase')}:
+              {cascadeProgress ? t(cascadeProgress.labelKey as TranslationKey) : '…'}
+            </span>
+            <span>{t('cascade.progress.elapsed')}: {formatDuration(cascadeElapsedMs)}</span>
+            {#if cascadeProgress}
+              <span>
+                {t('cascade.progress.remaining', {
+                  seconds: Math.max(0, Math.ceil(cascadeProgress.estimatedRemainingMs / 1000)),
+                })}
+              </span>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
+      {#if completionToast && !cascadeBusy}
+        <button
+          type="button"
+          class="sk-completion-toast"
+          data-testid="completion-toast"
+          onclick={() => {
+            completionToast = null;
+            activeTab = 'cascade';
+          }}
+        >
+          <Icon name="check_circle" size={20} />
+          <span><strong>{t('cascade.toast.done')}</strong> · {completionToast}</span>
+        </button>
+      {/if}
       {#if errorMessage}
         <div class="sk-banner error" role="alert">
           <Icon name="error" size={18} />
@@ -569,6 +740,17 @@
               <button type="button" class="sk-pill-btn primary" onclick={() => (activeTab = 'cascade')}>
                 <span>{t('dashboard.openFinding')}</span>
               </button>
+            </div>
+          </section>
+        {/if}
+
+        {#if activeRun}
+          <section class="sk-section">{@render runStatusBar(activeRun)}</section>
+        {:else if storage?.runs[0]}
+          <section class="sk-section">
+            <div class="sk-banner info" data-testid="last-run-time">
+              <Icon name="history" size={18} />
+              <span>{t('cascade.status.lastRun', { time: formatTime(storage.runs[0].createdAt) })}</span>
             </div>
           </section>
         {/if}
@@ -746,6 +928,7 @@
               <span>{t('cascade.noRunYet')}</span>
             </div>
           {:else}
+            {@render runStatusBar(activeRun)}
             <!-- Run Summary Strip -->
             <div class="sk-env-pills">
               <span class="sk-pill-chip warn">
@@ -796,6 +979,16 @@
                   <div class="sk-phase-content">
                     <div class="sk-phase-head">
                       <span class="sk-phase-title">{t(phase.labelKey as TranslationKey)}</span>
+                      <span class="sk-phase-result" data-testid={`phase-result-${idx}`}>
+                        {#if phase.state === 'passed'}
+                          <Icon name="check_circle" size={16} />
+                        {/if}
+                        {phaseFindingCount(phase) === 0
+                          ? t('cascade.phaseResult.noFindings')
+                          : t('cascade.phaseResult.findings', { count: phaseFindingCount(phase) })}
+                        · {t('cascade.phaseResult.checks', { count: phase.results.length })}
+                        · {formatDuration(phaseDurationMs(phase))}
+                      </span>
                       <span class={['sk-status-pill', phaseTone(phase.state)]}>
                         {t(`cascade.state.${phase.state}` as TranslationKey)}
                       </span>
@@ -1122,6 +1315,14 @@
         <!-- Snapshot Diff -->
         <section class="sk-section">
           <h2 class="sk-section-title">{t('log.diffTitle')}</h2>
+          {#if activeDiff}
+            <p class="sk-meta-text" data-testid="history-changes-summary">
+              {t('cascade.changes.title')}:
+              {t('cascade.changes.new', { count: activeDiff.newFindings.length })} ·
+              {t('cascade.changes.resolved', { count: activeDiff.resolvedFindings.length })} ·
+              {t('cascade.changes.unchanged', { count: activeDiff.unchangedFindings.length })}
+            </p>
+          {/if}
           {#if runSelectOptions.length < 2}
             <p class="sk-meta-text">{t('log.diffNeedTwo')}</p>
           {:else}
@@ -2037,4 +2238,22 @@
       white-space: nowrap;
     }
   }
+
+  .sk-progress, .sk-run-status, .sk-completion-toast {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    border-radius: var(--radius-section); padding: 14px 16px; margin-bottom: 14px;
+    background-color: var(--accent-primary-soft); color: var(--text-primary);
+  }
+  .sk-progress { flex-direction: column; align-items: stretch; }
+  .sk-progress-head, .sk-progress-meta { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .sk-progress-meta { color: var(--text-secondary); font-size: 12.5px; }
+  .sk-progress-track { height: 8px; border-radius: var(--radius-pill); background-color: var(--surface-panel); overflow: hidden; }
+  .sk-progress-fill { height: 100%; border-radius: inherit; background-color: var(--accent-primary); transition: width var(--motion-base) var(--ease-out); }
+  .sk-run-status.ok { background-color: var(--status-ok-bg); }
+  .sk-run-status.warn { background-color: var(--status-warn-bg); }
+  .sk-run-status-icon { color: var(--status-ok-ink); display: flex; }
+  .sk-run-status.warn .sk-run-status-icon { color: var(--status-warn-ink); }
+  .sk-completion-toast { width: 100%; border: 0; text-align: left; background-color: var(--status-ok-bg); box-shadow: var(--shadow-panel); }
+  .sk-phase-result { display: inline-flex; align-items: center; gap: 5px; color: var(--text-secondary); font-size: 12.5px; margin-left: auto; }
+  .sk-phase-result :global(svg) { color: var(--status-ok-ink); }
 </style>

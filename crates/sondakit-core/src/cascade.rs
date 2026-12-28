@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::{
     CascadePhase, CascadeRun, CatalogEntry, DiagnosisStatus, EnvironmentContext, FindingSeverity,
-    PhaseExecution, PhaseState, ProblemDomain, ProbeResult, RunMode, RunSummaryCounts,
+    CascadeProgress, PhaseExecution, PhaseState, ProblemDomain, ProbeResult, RunMode,
+    RunSummaryCounts,
 };
 
 pub trait ProbeExecutor: Send + Sync {
@@ -65,8 +66,22 @@ impl CascadeEngine {
         env: EnvironmentContext,
         executor: &dyn ProbeExecutor,
     ) -> CascadeRun {
+        self.run_with_progress(mode, target_domain, env, executor, &mut |_| {})
+    }
+
+    pub fn run_with_progress(
+        &self,
+        mode: RunMode,
+        target_domain: ProblemDomain,
+        env: EnvironmentContext,
+        executor: &dyn ProbeExecutor,
+        on_progress: &mut dyn FnMut(CascadeProgress),
+    ) -> CascadeRun {
         let started_at = Utc::now();
+        let started_instant = std::time::Instant::now();
         let selected_ids = self.resolve_probe_ids_for_domain(target_domain);
+        let total_checks = selected_ids.len();
+        let mut completed_checks = 0usize;
 
         let mut phases_out = Vec::with_capacity(CascadePhase::ALL.len());
         let mut root_cause_probe_id: Option<String> = None;
@@ -165,6 +180,23 @@ impl CascadeEngine {
                 }
 
                 phase_results.push(result);
+                completed_checks += 1;
+                let elapsed_ms = started_instant.elapsed().as_millis() as u64;
+                let remaining = total_checks.saturating_sub(completed_checks);
+                let estimated_remaining_ms = if completed_checks > 0 {
+                    elapsed_ms * remaining as u64 / completed_checks as u64
+                } else {
+                    0
+                };
+                on_progress(CascadeProgress {
+                    completed_checks,
+                    total_checks,
+                    phase,
+                    label_key: phase.label_key().to_string(),
+                    probe_id: entry.id.clone(),
+                    elapsed_ms,
+                    estimated_remaining_ms,
+                });
 
                 // Stop executing remaining probes in this phase if a blocking root cause fired.
                 if phase_has_root_cause {
@@ -269,6 +301,28 @@ mod tests {
             platform_limits: vec![],
             collected_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn progress_reports_completed_total_phase_and_eta() {
+        let engine = CascadeEngine::new(default_catalog());
+        let exec = FakeExecutor { confirm_ids: vec![] };
+        let mut events = Vec::new();
+        let run = engine.run_with_progress(
+            RunMode::FullCascade,
+            ProblemDomain::All,
+            sample_env(PlatformKind::Windows),
+            &exec,
+            &mut |progress| events.push(progress),
+        );
+        assert!(!events.is_empty());
+        assert_eq!(events.last().unwrap().completed_checks, events.len());
+        assert_eq!(events.last().unwrap().total_checks, engine.catalog().len());
+        assert_eq!(events.last().unwrap().estimated_remaining_ms, 0);
+        assert_eq!(
+            run.phases.iter().map(|phase| phase.results.len()).sum::<usize>(),
+            events.len()
+        );
     }
 
     #[test]
