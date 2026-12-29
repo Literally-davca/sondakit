@@ -5,6 +5,7 @@ pub mod android_net;
 pub mod captive;
 pub mod dns;
 pub mod dual_stack;
+pub mod extra;
 pub mod filters;
 pub mod ntp;
 pub mod pmtud;

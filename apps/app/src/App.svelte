@@ -1350,6 +1350,17 @@
             </div>
 
             {#if activeDiff}
+              <div class="sk-banner info" data-testid="diff-verdict">
+                <strong>
+                  {#if activeDiff.resolvedFindings.length > activeDiff.newFindings.length}
+                    {t('log.diffVerdictImproved', { resolved: activeDiff.resolvedFindings.length, newCount: activeDiff.newFindings.length })}
+                  {:else if activeDiff.newFindings.length > activeDiff.resolvedFindings.length}
+                    {t('log.diffVerdictWorse', { resolved: activeDiff.resolvedFindings.length, newCount: activeDiff.newFindings.length })}
+                  {:else}
+                    {t('log.diffVerdictSame')}
+                  {/if}
+                </strong>
+              </div>
               <div class="sk-diff-grid" data-testid="snapshot-diff-panel">
                 <div class="sk-diff-col">
                   <div class="sk-subhead">{t('log.diffNew')} ({activeDiff.newFindings.length})</div>

@@ -10,7 +10,7 @@ use sondakit_core::catalog::default_catalog;
 use sondakit_core::diff::RunDiff;
 use sondakit_core::{
     CascadeRun, CatalogEntry, DiagnosisStatus, EnvironmentContext, EvidenceItem, FindingSeverity,
-    ManagementMode, NetworkAdapterSummary, PowerSource, ProblemDomain, ProbeResult,
+    ManagementMode, NetworkAdapterSummary, PowerSource, ProbeResult, ProblemDomain,
     RepairDescriptor, RepairRisk, RunMode, SystemEventEntry,
 };
 use sondakit_platform::{
@@ -28,6 +28,7 @@ use sondakit_probes::dns::{
 use sondakit_probes::dual_stack::{
     evaluate_ipv6_masking, is_global_ipv6, run_dual_stack_tcp_probe, DualStackResult,
 };
+use sondakit_probes::extra::{backup_verdict, battery_verdict, run_speed_test, scan_lan};
 use sondakit_probes::filters::{
     evaluate_eee_duplex, evaluate_proxy_desync, evaluate_tcp_sockets, evaluate_vpn_kill_switch,
     evaluate_wifi_sticky, WifiStickyInput,
@@ -38,26 +39,25 @@ use sondakit_probes::printer::{
     evaluate_printnightmare, evaluate_usb_printer_suspend, evaluate_windows_printer_path,
     probe_printer_ip, send_raw_test_page, PrinterIpProbeResult, WindowsPrinterAuditInput,
 };
-use sondakit_probes::toolbox::{
-    audit_path_entries, check_smb_445, parse_hosts_overrides, run_connection_quality_probe,
-    send_wol_magic_packet,
-};
 use sondakit_probes::system_hw::{
     evaluate_audio_bluetooth, evaluate_bsod_restarts, evaluate_camera_mic, evaluate_disk_and_wu,
     evaluate_fast_startup, evaluate_security_posture, evaluate_slow_boot, evaluate_smart_nvme,
     evaluate_thermal_3_stage, StorageHealthVerdict, WindowsSystemHwSnapshot,
 };
+use sondakit_probes::toolbox::{
+    audit_path_entries, check_smb_445, parse_hosts_overrides, run_connection_quality_probe,
+    send_wol_magic_packet,
+};
 use sondakit_report::{
-    build_report_export, parse_imported_report, AnonymizeOptions, RenderedReportExport,
-    ReportBundle,
+    build_report_export, parse_imported_report, render_pdf_report, AnonymizeOptions,
+    RenderedReportExport, ReportBundle,
 };
 use sondakit_safety::{
     execute_guarded_repair, execute_guarded_rollback, validate_repair_gate, AuditRecord,
     RepairExecutionOutcome, RollbackEntry,
 };
 use sondakit_storage::{
-    LocalStore, StoragePaths, StoredRunSummary, StoredSnapshotSummary,
-    ToolRunRecord,
+    LocalStore, StoragePaths, StoredRunSummary, StoredSnapshotSummary, ToolRunRecord,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_sondakit_android::{
@@ -112,10 +112,7 @@ fn collect_live_environment(
 ) -> Result<(EnvironmentContext, Option<AndroidEnvironmentSnapshot>), String> {
     let mut env = state
         .platform
-        .collect_environment(
-            state.paths.mode,
-            state.paths.data_dir.display().to_string(),
-        )
+        .collect_environment(state.paths.mode, state.paths.data_dir.display().to_string())
         .map_err(|e| e.to_string())?;
 
     let android_snap = app.sondakit_android().get_environment_snapshot().ok();
@@ -199,8 +196,11 @@ impl<'a> LiveCascadeExecutor<'a> {
                     .and_then(|s| s.mtu)
                     .map(|m| m.min(u16::MAX as u32) as u16)
                     .unwrap_or(1500);
-                let dns_v4 = android_snap
-                    .and_then(|s| s.dns_servers.iter().find_map(|d| d.parse::<Ipv4Addr>().ok()));
+                let dns_v4 = android_snap.and_then(|s| {
+                    s.dns_servers
+                        .iter()
+                        .find_map(|d| d.parse::<Ipv4Addr>().ok())
+                });
                 (None, global_v6, mtu, dns_v4)
             }
         };
@@ -227,8 +227,9 @@ impl<'a> LiveCascadeExecutor<'a> {
     }
 
     fn dual_stack(&self) -> &DualStackResult {
-        self.dual_stack_cell
-            .get_or_init(|| run_dual_stack_tcp_probe(self.has_global_ipv6, Duration::from_millis(1200)))
+        self.dual_stack_cell.get_or_init(|| {
+            run_dual_stack_tcp_probe(self.has_global_ipv6, Duration::from_millis(1200))
+        })
     }
 
     fn ncsi(&self) -> &CaptivePortalResult {
@@ -259,9 +260,10 @@ impl<'a> LiveCascadeExecutor<'a> {
             let (sys_label, sys_a, canary_nxdomain) = if let Some(sys_ip) = self.system_dns_v4 {
                 let sys_addr = SocketAddr::new(IpAddr::V4(sys_ip), 53);
                 let a = query_dns_udp(sys_addr, domain, DNS_TYPE_A, timeout);
-                let canary = query_dns_udp(sys_addr, "use-application-dns.net", DNS_TYPE_A, timeout)
-                    .map(|r| r.rcode == 3)
-                    .unwrap_or(false);
+                let canary =
+                    query_dns_udp(sys_addr, "use-application-dns.net", DNS_TYPE_A, timeout)
+                        .map(|r| r.rcode == 3)
+                        .unwrap_or(false);
                 (sys_ip.to_string(), a, canary)
             } else {
                 ("none".to_string(), None, false)
@@ -493,7 +495,11 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                             value: snap.active_transport.clone(),
                             numeric_metric: None,
                         }],
-                        if link_down { entry.repair.clone() } else { None },
+                        if link_down {
+                            entry.repair.clone()
+                        } else {
+                            None
+                        },
                         start,
                     );
                 }
@@ -540,7 +546,11 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                                     numeric_metric: None,
                                 },
                             ],
-                            if link_down { entry.repair.clone() } else { None },
+                            if link_down {
+                                entry.repair.clone()
+                            } else {
+                                None
+                            },
                             start,
                         )
                     }
@@ -570,7 +580,10 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                             EvidenceItem {
                                 key: "wifi_rssi_dbm".into(),
                                 label: "Current signal (RSSI)".into(),
-                                value: format!("{} dBm ({}%)", wifi.current_rssi_dbm, wifi.signal_quality_pct),
+                                value: format!(
+                                    "{} dBm ({}%)",
+                                    wifi.current_rssi_dbm, wifi.signal_quality_pct
+                                ),
                                 numeric_metric: Some((-wifi.current_rssi_dbm) as f64),
                             },
                             EvidenceItem {
@@ -618,7 +631,9 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                         entry,
                         DiagnosisStatus::Passthrough,
                         FindingSeverity::Info,
-                        Some("No active Wi-Fi association detected (wired or disconnected).".into()),
+                        Some(
+                            "No active Wi-Fi association detected (wired or disconnected).".into(),
+                        ),
                         vec![],
                         None,
                         start,
@@ -859,7 +874,9 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                     entry,
                     DiagnosisStatus::Passthrough,
                     FindingSeverity::Info,
-                    Some("ARP table inspection is Windows-only (restricted on Android 10+).".into()),
+                    Some(
+                        "ARP table inspection is Windows-only (restricted on Android 10+).".into(),
+                    ),
                     vec![],
                     None,
                     start,
@@ -920,7 +937,9 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                                 } else {
                                     vpn_in.residual_vpn_routes_on_down_iface.join("; ")
                                 },
-                                numeric_metric: Some(vpn_in.residual_vpn_routes_on_down_iface.len() as f64),
+                                numeric_metric: Some(
+                                    vpn_in.residual_vpn_routes_on_down_iface.len() as f64,
+                                ),
                             },
                             EvidenceItem {
                                 key: "vpn_verdict".into(),
@@ -1240,10 +1259,7 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                         label: "AF_INET6 TCP [2606:4700:4700::1111]:443".into(),
                         value: match ds.ipv6_latency_ms {
                             Some(ms) => format!("OK ({ms} ms)"),
-                            None => ds
-                                .ipv6_error
-                                .clone()
-                                .unwrap_or_else(|| "Not tested".into()),
+                            None => ds.ipv6_error.clone().unwrap_or_else(|| "Not tested".into()),
                         },
                         numeric_metric: ds.ipv6_latency_ms.map(|m| m as f64),
                     },
@@ -1417,7 +1433,8 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
 
             "phase3.connectivity.dns_cache" => {
                 let dns = self.dns_comparison();
-                let stale_suspected = dns.system_answers.is_empty() && !dns.public_answers.is_empty();
+                let stale_suspected =
+                    dns.system_answers.is_empty() && !dns.public_answers.is_empty();
                 let status = if stale_suspected {
                     DiagnosisStatus::Confirmed
                 } else {
@@ -1516,7 +1533,9 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                                 value: format!(
                                     "active={}, server={}",
                                     snap.private_dns_active,
-                                    snap.private_dns_server.as_deref().unwrap_or("automatic/off")
+                                    snap.private_dns_server
+                                        .as_deref()
+                                        .unwrap_or("automatic/off")
                                 ),
                                 numeric_metric: None,
                             },
@@ -2479,16 +2498,20 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                         vec![EvidenceItem {
                             key: "windows_battery".into(),
                             label: "Battery status".into(),
-                            value: if sys.battery_present {
-                                format!(
-                                    "Battery present ({}%)",
-                                    sys.battery_percent
-                                        .map(|p| p.to_string())
-                                        .unwrap_or_else(|| "n/a".into())
-                                )
-                            } else {
-                                "Desktop / AC-only (no battery installed)".into()
-                            },
+                            value: format!(
+                                "{} charging={:?} minutes_remaining={:?} wear={}",
+                                battery_verdict(
+                                    sys.battery_present,
+                                    sys.battery_percent,
+                                    sys.battery_charging,
+                                    sys.battery_wear_percent,
+                                ),
+                                sys.battery_charging,
+                                sys.battery_minutes_remaining,
+                                sys.battery_wear_percent
+                                    .map(|w| format!("{w:.0}%"))
+                                    .unwrap_or_else(|| "not reported by OS".into())
+                            ),
                             numeric_metric: sys.battery_percent.map(|p| p as f64),
                         }],
                         None,
@@ -2500,6 +2523,68 @@ impl<'a> ProbeExecutor for LiveCascadeExecutor<'a> {
                     DiagnosisStatus::Passthrough,
                     FindingSeverity::Info,
                     Some("Battery & storage overview unavailable.".into()),
+                    vec![],
+                    None,
+                    start,
+                )
+            }
+
+            "phase5.storage.backup_space" => {
+                if let Some(ref sys) = self.win_sys {
+                    let verdict = backup_verdict(
+                        sys.disk_and_wu.system_drive_free_gb,
+                        sys.disk_and_wu.system_drive_total_gb,
+                        sys.backup_configured,
+                    );
+                    let low = sys.disk_and_wu.system_drive_free_gb < 10.0;
+                    let no_backup = sys.backup_configured == Some(false);
+                    let status = if low || no_backup {
+                        DiagnosisStatus::Confirmed
+                    } else {
+                        DiagnosisStatus::Rejected
+                    };
+                    return make_probe_result(
+                        entry,
+                        status,
+                        if status == DiagnosisStatus::Confirmed {
+                            FindingSeverity::Warning
+                        } else {
+                            FindingSeverity::Info
+                        },
+                        None,
+                        vec![
+                            EvidenceItem {
+                                key: "free_space_gb".into(),
+                                label: "Free space on system drive".into(),
+                                value: format!(
+                                    "{:.1} GB of {:.0} GB free",
+                                    sys.disk_and_wu.system_drive_free_gb,
+                                    sys.disk_and_wu.system_drive_total_gb
+                                ),
+                                numeric_metric: Some(sys.disk_and_wu.system_drive_free_gb),
+                            },
+                            EvidenceItem {
+                                key: "backup_configured".into(),
+                                label: "Backup (File History)".into(),
+                                value: format!("{:?}", sys.backup_configured),
+                                numeric_metric: None,
+                            },
+                            EvidenceItem {
+                                key: "backup_verdict".into(),
+                                label: "Evaluation".into(),
+                                value: verdict,
+                                numeric_metric: None,
+                            },
+                        ],
+                        None,
+                        start,
+                    );
+                }
+                make_probe_result(
+                    entry,
+                    DiagnosisStatus::Passthrough,
+                    FindingSeverity::Info,
+                    Some("Backup & free-space check applies to Windows in this build.".into()),
                     vec![],
                     None,
                     start,
@@ -2763,7 +2848,8 @@ fn run_cascade(
 
     let run = match mode {
         RunMode::FullCascade | RunMode::ProblemPicker => {
-            let exec = LiveCascadeExecutor::new(state.platform.as_ref(), &env, android_snap.as_ref());
+            let exec =
+                LiveCascadeExecutor::new(state.platform.as_ref(), &env, android_snap.as_ref());
             let progress_app = app.clone();
             let r = engine.run_with_progress(mode, target_domain, env, &exec, &mut |progress| {
                 let _ = progress_app.emit("cascade-progress", progress);
@@ -2804,7 +2890,10 @@ fn list_diagnostic_runs(
 }
 
 #[tauri::command]
-fn get_diagnostic_run(id: String, state: State<'_, AppState>) -> Result<Option<CascadeRun>, String> {
+fn get_diagnostic_run(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<CascadeRun>, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.get_cascade_run(&id).map_err(|e| e.to_string())
 }
@@ -2844,7 +2933,10 @@ fn execute_repair_action(
             "{}".into(),
             None,
             || {
-                let msg = state.platform.flush_dns_cache().map_err(|e| e.to_string())?;
+                let msg = state
+                    .platform
+                    .flush_dns_cache()
+                    .map_err(|e| e.to_string())?;
                 Ok((
                     "dns_cache_flushed".to_string(),
                     serde_json::json!({ "result": msg }).to_string(),
@@ -2999,7 +3091,9 @@ fn execute_repair_action(
                 None,
                 || {
                     if env.platform == sondakit_core::PlatformKind::Android {
-                        let res = app.sondakit_android().open_settings_panel(target.to_string())?;
+                        let res = app
+                            .sondakit_android()
+                            .open_settings_panel(target.to_string())?;
                         Ok((
                             res.action_used.clone(),
                             serde_json::json!({ "action": res.action_used }).to_string(),
@@ -3057,10 +3151,11 @@ fn revert_rollback_entry(
 
     let outcome = match entry.action_id.as_str() {
         "repair.demo.guided_config" => {
-            let target_profile = serde_json::from_str::<serde_json::Value>(&entry.before_payload_json)
-                .ok()
-                .and_then(|v| v.get("profile").and_then(|p| p.as_str()).map(String::from))
-                .unwrap_or_else(|| "baseline".to_string());
+            let target_profile =
+                serde_json::from_str::<serde_json::Value>(&entry.before_payload_json)
+                    .ok()
+                    .and_then(|v| v.get("profile").and_then(|p| p.as_str()).map(String::from))
+                    .unwrap_or_else(|| "baseline".to_string());
             execute_guarded_rollback(
                 &entry,
                 || {
@@ -3125,15 +3220,17 @@ fn run_phase1_spike_reads(
         Err(_) => (false, 0),
     };
 
-    let (android_snapshot, android_bridge_note) =
-        match app.sondakit_android().get_environment_snapshot() {
-            Ok(snap) => (
-                Some(snap),
-                "Connected to internal SondakitAndroidPlugin (ConnectivityManager + BatteryManager)."
-                    .to_string(),
-            ),
-            Err(note) => (None, note),
-        };
+    let (android_snapshot, android_bridge_note) = match app
+        .sondakit_android()
+        .get_environment_snapshot()
+    {
+        Ok(snap) => (
+            Some(snap),
+            "Connected to internal SondakitAndroidPlugin (ConnectivityManager + BatteryManager)."
+                .to_string(),
+        ),
+        Err(note) => (None, note),
+    };
 
     let (network_read_ok, network_adapters, network_read_note) = match state
         .platform
@@ -3161,7 +3258,11 @@ fn run_phase1_spike_reads(
                         snap.has_captive_portal,
                         snap.private_dns_server
                             .as_deref()
-                            .unwrap_or(if snap.private_dns_active { "auto" } else { "off" })
+                            .unwrap_or(if snap.private_dns_active {
+                                "auto"
+                            } else {
+                                "off"
+                            })
                     ),
                     interface_type: snap.active_transport.clone(),
                     oper_status: if snap.is_validated {
@@ -3244,10 +3345,7 @@ fn run_uac_spike_action(
 ) -> Result<UacSpikeOutcome, String> {
     let env = state
         .platform
-        .collect_environment(
-            state.paths.mode,
-            state.paths.data_dir.display().to_string(),
-        )
+        .collect_environment(state.paths.mode, state.paths.data_dir.display().to_string())
         .map_err(|e| e.to_string())?;
 
     let before = state
@@ -3294,7 +3392,8 @@ fn run_uac_spike_action(
                 created_at: Utc::now(),
                 action_id: "spike.uac.hklm_marker".to_string(),
                 title_key: "spike.uac.title".to_string(),
-                before_payload_json: serde_json::json!({ "state": outcome.before_state }).to_string(),
+                before_payload_json: serde_json::json!({ "state": outcome.before_state })
+                    .to_string(),
                 after_payload_json: serde_json::json!({ "state": outcome.after_state }).to_string(),
                 reverted_at: None,
             };
@@ -3386,7 +3485,11 @@ fn run_toolbox_tool(
                 .map_err(|_| format!("Invalid IP address: '{ip_str}'"))?;
             let res = probe_printer_ip(parsed, Duration::from_millis(800));
             let st = if res.port_9100_raw_open || res.port_631_ipp_open {
-                if res.snmp_reachable { "ok" } else { "warn" }
+                if res.snmp_reachable {
+                    "ok"
+                } else {
+                    "warn"
+                }
             } else {
                 "err"
             };
@@ -3407,8 +3510,18 @@ fn run_toolbox_tool(
                 .parse()
                 .map_err(|_| format!("Invalid IP address: '{ip_str}'"))?;
             match send_raw_test_page(parsed, Duration::from_millis(1500)) {
-                Ok(msg) => ("ok".into(), ip_str, msg.clone(), serde_json::json!({ "message": msg })),
-                Err(err) => ("err".into(), ip_str, err.clone(), serde_json::json!({ "error": err })),
+                Ok(msg) => (
+                    "ok".into(),
+                    ip_str,
+                    msg.clone(),
+                    serde_json::json!({ "message": msg }),
+                ),
+                Err(err) => (
+                    "err".into(),
+                    ip_str,
+                    err.clone(),
+                    serde_json::json!({ "error": err }),
+                ),
             }
         }
         "dual_stack" => {
@@ -3437,7 +3550,11 @@ fn run_toolbox_tool(
                     .unwrap_or_else(|| "Failed".into()),
                 ds.ipv6_latency_ms
                     .map(|m| format!("{m} ms"))
-                    .unwrap_or_else(|| if has_v6 { "Failed (blackhole)".into() } else { "Not assigned".into() }),
+                    .unwrap_or_else(|| if has_v6 {
+                        "Failed (blackhole)".into()
+                    } else {
+                        "Not assigned".into()
+                    }),
                 has_v6
             );
             (
@@ -3459,7 +3576,11 @@ fn run_toolbox_tool(
                 let pmtud = binary_search_path_mtu(1500, |payload| {
                     state
                         .platform
-                        .send_icmp_df_probe(Ipv4Addr::new(1, 1, 1, 1), payload, Duration::from_millis(600))
+                        .send_icmp_df_probe(
+                            Ipv4Addr::new(1, 1, 1, 1),
+                            payload,
+                            Duration::from_millis(600),
+                        )
                         .unwrap_or(false)
                 });
                 let st = if matches!(
@@ -3510,7 +3631,13 @@ fn run_toolbox_tool(
             } else {
                 ("none".into(), None, false)
             };
-            let cmp = evaluate_dns_comparison(&domain, &sys_label, sys_a.as_ref(), pub_merged.as_ref(), canary);
+            let cmp = evaluate_dns_comparison(
+                &domain,
+                &sys_label,
+                sys_a.as_ref(),
+                pub_merged.as_ref(),
+                canary,
+            );
             let st = match cmp.status {
                 DiagnosisStatus::Confirmed => "warn",
                 DiagnosisStatus::Indeterminate => "err",
@@ -3556,7 +3683,12 @@ fn run_toolbox_tool(
                 target_clean.clone()
             };
             let msg = send_wol_magic_packet(&mac)?;
-            ("ok".into(), mac, msg.clone(), serde_json::json!({ "message": msg }))
+            (
+                "ok".into(),
+                mac,
+                msg.clone(),
+                serde_json::json!({ "message": msg }),
+            )
         }
         "hosts_path_smb" => {
             let hosts_path = if cfg!(target_os = "windows") {
@@ -3567,8 +3699,13 @@ fn run_toolbox_tool(
             let hosts_content = std::fs::read_to_string(hosts_path).unwrap_or_default();
             let overrides = parse_hosts_overrides(&hosts_content);
             let path_val = std::env::var("PATH").unwrap_or_default();
-            let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
-            let path_audit = audit_path_entries(&path_val, sep, |p| std::path::Path::new(p).exists());
+            let sep = if cfg!(target_os = "windows") {
+                ';'
+            } else {
+                ':'
+            };
+            let path_audit =
+                audit_path_entries(&path_val, sep, |p| std::path::Path::new(p).exists());
             let smb_result = if !target_clean.is_empty() {
                 Some(check_smb_445(&target_clean, Duration::from_millis(1000))?)
             } else {
@@ -3610,7 +3747,11 @@ fn run_toolbox_tool(
             {
                 Ok(snap) => {
                     let v = evaluate_tcp_sockets(&snap.tcp_sockets, snap.ephemeral_port_range);
-                    let st = if v.status == DiagnosisStatus::Confirmed { "warn" } else { "ok" };
+                    let st = if v.status == DiagnosisStatus::Confirmed {
+                        "warn"
+                    } else {
+                        "ok"
+                    };
                     let top_preview: Vec<_> = snap.tcp_sockets.iter().take(25).collect();
                     (
                         st.into(),
@@ -3659,6 +3800,160 @@ fn run_toolbox_tool(
                 }),
             )
         }
+
+        "internet_speed" => {
+            let res = run_speed_test();
+            let st = if res.download_mbps.is_none() {
+                "err"
+            } else if res.download_mbps.unwrap_or(0.0) < 10.0 {
+                "warn"
+            } else {
+                "ok"
+            };
+            let history: Vec<serde_json::Value> = state
+                .store
+                .lock()
+                .map(|store| {
+                    store
+                        .list_tool_runs(50)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|r| r.tool_id == "internet_speed")
+                        .take(10)
+                        .map(|r| {
+                            serde_json::json!({
+                                "at": r.created_at, "summary": r.summary, "status": r.status
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let summary = format!(
+                "Down {} / Up {} / latency {} — {}",
+                res.download_mbps
+                    .map(|v| format!("{v:.1} Mbps"))
+                    .unwrap_or_else(|| "n/a".into()),
+                res.upload_mbps
+                    .map(|v| format!("{v:.1} Mbps"))
+                    .unwrap_or_else(|| "n/a".into()),
+                res.latency_ms
+                    .map(|v| format!("{v:.0} ms"))
+                    .unwrap_or_else(|| "n/a".into()),
+                res.verdict
+            );
+            let mut details = serde_json::to_value(&res).unwrap_or_default();
+            details["history"] = serde_json::json!(history);
+            (st.into(), res.server.clone(), summary, details)
+        }
+        "lan_scan" => {
+            let adapters = state.platform.read_network_interfaces().unwrap_or_default();
+            let local_ip = adapters
+                .iter()
+                .filter(|a| a.interface_type != "Loopback" && a.oper_status == "Up")
+                .flat_map(|a| a.ipv4_addresses.iter())
+                .find_map(|ip| ip.parse::<Ipv4Addr>().ok())
+                .filter(|ip| ip.is_private());
+            match local_ip {
+                Some(ip) => {
+                    let res = scan_lan(ip);
+                    let st = if res.devices.is_empty() { "warn" } else { "ok" };
+                    let summary = res.verdict.clone();
+                    (
+                        st.into(),
+                        res.subnet.clone(),
+                        summary,
+                        serde_json::to_value(&res).unwrap_or_default(),
+                    )
+                }
+                None => (
+                    "warn".into(),
+                    "LAN".into(),
+                    "No private IPv4 address found, LAN scan needs a local network connection."
+                        .into(),
+                    serde_json::json!({ "supported": false }),
+                ),
+            }
+        }
+        "startup_impact" | "battery_power" | "security_overview" | "backup_space"
+        | "disk_health" => {
+            let sys = state.platform.collect_system_hw_diagnostics(&[]).ok();
+            match sys {
+                Some(sys) => {
+                    let (summary, details, st) = match tool_id.as_str() {
+                        "startup_impact" => {
+                            let (status, detail) = evaluate_slow_boot(&sys);
+                            (
+                                detail,
+                                serde_json::json!({
+                                    "count": sys.startup_items_count,
+                                    "items": sys.startup_items_detailed,
+                                }),
+                                if status == DiagnosisStatus::Confirmed { "warn" } else { "ok" },
+                            )
+                        }
+                        "battery_power" => (
+                            battery_verdict(sys.battery_present, sys.battery_percent, sys.battery_charging, sys.battery_wear_percent),
+                            serde_json::json!({
+                                "present": sys.battery_present,
+                                "percent": sys.battery_percent,
+                                "charging": sys.battery_charging,
+                                "minutesRemaining": sys.battery_minutes_remaining,
+                                "wearPercent": sys.battery_wear_percent,
+                                "wearNote": "Wear is shown only when the OS reports it; Windows standard power status does not expose wear without elevation/vendor data."
+                            }),
+                            if sys.battery_present && sys.battery_percent.map(|p| p <= 15).unwrap_or(false) { "warn" } else { "ok" },
+                        ),
+                        "security_overview" => {
+                            let (status, detail) = evaluate_security_posture(&sys);
+                            (
+                                detail,
+                                serde_json::json!({
+                                    "firewallDomain": sys.firewall_domain_enabled,
+                                    "firewallPrivate": sys.firewall_private_enabled,
+                                    "firewallPublic": sys.firewall_public_enabled,
+                                    "defenderService": sys.defender_service_enabled,
+                                    "defenderRealtime": sys.defender_realtime_enabled,
+                                    "bitlockerSystemDrive": sys.bitlocker_system_drive,
+                                    "secureBoot": sys.secure_boot_enabled,
+                                }),
+                                if status == DiagnosisStatus::Confirmed { "warn" } else { "ok" },
+                            )
+                        }
+                        "backup_space" => (
+                            backup_verdict(sys.disk_and_wu.system_drive_free_gb, sys.disk_and_wu.system_drive_total_gb, sys.backup_configured),
+                            serde_json::json!({
+                                "freeGb": sys.disk_and_wu.system_drive_free_gb,
+                                "totalGb": sys.disk_and_wu.system_drive_total_gb,
+                                "backupConfigured": sys.backup_configured,
+                            }),
+                            if sys.backup_configured == Some(false) || sys.disk_and_wu.system_drive_free_gb < 10.0 { "warn" } else { "ok" },
+                        ),
+                        _ => {
+                            let mut parts = Vec::new();
+                            let mut worst = "ok";
+                            for drive in &sys.smart_drives {
+                                let (status, _verdict, msg) = evaluate_smart_nvme(drive);
+                                if status == DiagnosisStatus::Confirmed { worst = "err"; }
+                                else if status == DiagnosisStatus::Indeterminate && worst == "ok" { worst = "warn"; }
+                                parts.push(msg);
+                            }
+                            (
+                                parts.join(" "),
+                                serde_json::json!({ "drives": sys.smart_drives }),
+                                worst,
+                            )
+                        }
+                    };
+                    (st.into(), "Local system".into(), summary, details)
+                }
+                None => (
+                    "warn".into(),
+                    "Local system".into(),
+                    "System overview is available on Windows in this build; on Android use the cascade battery/storage check.".into(),
+                    serde_json::json!({ "supported": false }),
+                ),
+            }
+        }
         other => return Err(format!("Unknown toolbox tool: '{other}'")),
     };
 
@@ -3690,7 +3985,11 @@ fn generate_report_preview(
         .get_cascade_run(&run_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Diagnostic run not found: {run_id}"))?;
-    Ok(build_report_export(&run, &options, env!("CARGO_PKG_VERSION")))
+    Ok(build_report_export(
+        &run,
+        &options,
+        env!("CARGO_PKG_VERSION"),
+    ))
 }
 
 #[tauri::command]
@@ -3709,9 +4008,12 @@ fn save_report_files(
     std::fs::create_dir_all(&reports_dir).map_err(|e| e.to_string())?;
     let html_path = reports_dir.join(format!("{}.html", rendered.suggested_basename));
     let json_path = reports_dir.join(format!("{}.json", rendered.suggested_basename));
+    let pdf_path = reports_dir.join(format!("{}.pdf", rendered.suggested_basename));
     std::fs::write(&html_path, rendered.html_content).map_err(|e| e.to_string())?;
     std::fs::write(&json_path, rendered.json_content).map_err(|e| e.to_string())?;
+    std::fs::write(&pdf_path, render_pdf_report(&rendered.bundle)).map_err(|e| e.to_string())?;
     Ok(vec![
+        pdf_path.display().to_string(),
         html_path.display().to_string(),
         json_path.display().to_string(),
     ])
@@ -3754,9 +4056,7 @@ fn get_storage_state(state: State<'_, AppState>) -> Result<StorageStatePayload, 
         .get_setting("demo_repair_profile")
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| "baseline".to_string());
-    let snapshots = store
-        .list_recent_snapshots(10)
-        .map_err(|e| e.to_string())?;
+    let snapshots = store.list_recent_snapshots(10).map_err(|e| e.to_string())?;
     let runs = store.list_cascade_runs(20).map_err(|e| e.to_string())?;
     let tool_runs = store.list_tool_runs(20).map_err(|e| e.to_string())?;
     let audit_log = store.list_recent_audit(25).map_err(|e| e.to_string())?;
@@ -3806,9 +4106,11 @@ pub fn run() {
                     .app_local_data_dir()
                     .unwrap_or_else(|_| PathBuf::from("./data"))
             };
-            let paths = sondakit_storage::resolve_storage_paths_for_exe(exe_path.as_deref(), &fallback_dir);
+            let paths =
+                sondakit_storage::resolve_storage_paths_for_exe(exe_path.as_deref(), &fallback_dir);
 
-            let store = LocalStore::open(&paths.db_path).or_else(|_| LocalStore::open_in_memory())?;
+            let store =
+                LocalStore::open(&paths.db_path).or_else(|_| LocalStore::open_in_memory())?;
             let platform = create_platform_adapter();
 
             let mut win_builder =
@@ -3886,7 +4188,9 @@ mod phase3_live_tests {
         assert_eq!(run.phases.len(), 6);
         let all_results: Vec<&ProbeResult> =
             run.phases.iter().flat_map(|p| p.results.iter()).collect();
-        assert!(all_results.iter().any(|r| r.probe_id == "phase0.env.context"));
+        assert!(all_results
+            .iter()
+            .any(|r| r.probe_id == "phase0.env.context"));
         assert!(all_results
             .iter()
             .any(|r| r.probe_id == "phase1.link.interface_state"));

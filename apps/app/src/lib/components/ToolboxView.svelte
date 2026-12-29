@@ -89,6 +89,48 @@
       titleKey: 'tools.pendingReboot.title',
       descKey: 'tools.pendingReboot.desc',
     },
+    {
+      id: 'internet_speed',
+      icon: 'bolt',
+      titleKey: 'tools.speed.title',
+      descKey: 'tools.speed.desc',
+    },
+    {
+      id: 'lan_scan',
+      icon: 'router',
+      titleKey: 'tools.lanScan.title',
+      descKey: 'tools.lanScan.desc',
+    },
+    {
+      id: 'startup_impact',
+      icon: 'play_arrow',
+      titleKey: 'tools.startup.title',
+      descKey: 'tools.startup.desc',
+    },
+    {
+      id: 'battery_power',
+      icon: 'battery',
+      titleKey: 'tools.battery.title',
+      descKey: 'tools.battery.desc',
+    },
+    {
+      id: 'security_overview',
+      icon: 'shield',
+      titleKey: 'tools.security.title',
+      descKey: 'tools.security.desc',
+    },
+    {
+      id: 'backup_space',
+      icon: 'folder_open',
+      titleKey: 'tools.backup.title',
+      descKey: 'tools.backup.desc',
+    },
+    {
+      id: 'disk_health',
+      icon: 'memory',
+      titleKey: 'tools.diskHealth.title',
+      descKey: 'tools.diskHealth.desc',
+    },
   ];
 
   let inputs = $state<Record<string, string>>({});

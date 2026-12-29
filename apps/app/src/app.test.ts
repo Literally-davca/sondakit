@@ -141,13 +141,13 @@ describe('Sondakit Phase 1 & 2 UI, cascade, rollback & regressions', () => {
     expect(appSource).toContain('background-color: var(--surface-popover);');
   });
 
-  it('renders Standalone Toolbox with all 9 atomic tools and runs a tool cleanly', async () => {
+  it('renders Standalone Toolbox with all 16 atomic tools and runs a tool cleanly', async () => {
     render(App);
     const toolsNav = screen.getAllByRole('button', { name: t('nav.tools') })[0];
     await fireEvent.click(toolsNav);
 
     const grid = await screen.findByTestId('toolbox-grid');
-    expect(grid.querySelectorAll('.sk-tool-card').length).toBe(9);
+    expect(grid.querySelectorAll('.sk-tool-card').length).toBe(16);
 
     const runBtns = screen.getAllByRole('button', { name: t('tools.runBtn') });
     await fireEvent.click(runBtns[1]); // IPv4 vs IPv6 dual-stack

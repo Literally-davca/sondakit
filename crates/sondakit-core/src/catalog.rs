@@ -680,5 +680,18 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             blocks_downstream_on_confirm: false,
             repair: None,
         },
+        CatalogEntry {
+            id: "phase5.storage.backup_space".into(),
+            phase: CascadePhase::Phase5SubsystemsHardware,
+            domain: ProblemDomain::PerformanceDisk,
+            frequency: FrequencyTier::Common,
+            title_key: "probe.phase5.backupSpace.title".into(),
+            cause_key: "probe.phase5.backupSpace.cause".into(),
+            remediation_key: "probe.phase5.backupSpace.remediation".into(),
+            supported_platforms: vec![PlatformKind::Windows, PlatformKind::Android],
+            prerequisites: vec!["phase0.env.context".into()],
+            blocks_downstream_on_confirm: false,
+            repair: None,
+        },
     ]
 }

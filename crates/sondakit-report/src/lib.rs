@@ -71,7 +71,13 @@ pub fn redact_text(input: &str, opts: &AnonymizeOptions) -> String {
 
 fn redact_user_paths(input: &str) -> String {
     let mut out = input.to_string();
-    for prefix in [r"C:\Users\", r"c:\Users\", r"C:/Users/", "/Users/", "/home/"] {
+    for prefix in [
+        r"C:\Users\",
+        r"c:\Users\",
+        r"C:/Users/",
+        "/Users/",
+        "/home/",
+    ] {
         let mut search_from = 0;
         while let Some(rel_idx) = out[search_from..].find(prefix) {
             let start = search_from + rel_idx + prefix.len();
@@ -141,7 +147,10 @@ fn is_public_non_reference_ipv4(ip: Ipv4Addr) -> bool {
     }
     // Keep well-known diagnostic reference DNS targets intact so reports remain readable
     let oct = ip.octets();
-    !matches!(oct, [1, 1, 1, 1] | [1, 0, 0, 1] | [8, 8, 8, 8] | [8, 8, 4, 4] | [9, 9, 9, 9])
+    !matches!(
+        oct,
+        [1, 1, 1, 1] | [1, 0, 0, 1] | [8, 8, 8, 8] | [8, 8, 4, 4] | [9, 9, 9, 9]
+    )
 }
 
 fn redact_public_ipv4s(input: &str) -> String {
@@ -220,7 +229,8 @@ pub fn anonymize_cascade_run(run: &CascadeRun, opts: &AnonymizeOptions) -> Casca
                 if opts.redact_wifi_identifiers && ev.key == "wifi_ssid" {
                     ev.value = "<REDACTED-SSID>".into();
                 } else if opts.redact_serial_numbers
-                    && (ev.key.contains("serial") || ev.label.to_ascii_lowercase().contains("serial"))
+                    && (ev.key.contains("serial")
+                        || ev.label.to_ascii_lowercase().contains("serial"))
                 {
                     ev.value = "<REDACTED-SERIAL>".into();
                 } else {
@@ -250,13 +260,9 @@ pub fn build_report_export(
         anonymization: opts.clone(),
         run: clean_run,
     };
-    let json_content =
-        serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
+    let json_content = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
     let html_content = render_html_report(&bundle);
-    let suggested_basename = format!(
-        "sondakit-report-{}",
-        now.format("%Y%m%d-%H%M%S")
-    );
+    let suggested_basename = format!("sondakit-report-{}", now.format("%Y%m%d-%H%M%S"));
 
     RenderedReportExport {
         bundle,
@@ -266,11 +272,161 @@ pub fn build_report_export(
     }
 }
 
+fn pdf_escape(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_control() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
+fn wrap_line(s: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in s.split_whitespace() {
+        if current.len() + word.len() + 1 > width && !current.is_empty() {
+            lines.push(current.clone());
+            current.clear();
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Renders a dependency-free PDF technician report (evidence-first, one clear
+/// action per finding). Text is ASCII-folded for the built-in Helvetica font.
+pub fn render_pdf_report(bundle: &ReportBundle) -> Vec<u8> {
+    let env = &bundle.run.environment;
+    let sum = &bundle.run.summary;
+    let mut lines: Vec<String> = vec![
+        "Sondakit diagnostic report".into(),
+        format!(
+            "Generated: {}  App: {}",
+            bundle.generated_at.format("%Y-%m-%d %H:%M UTC"),
+            bundle.app_version
+        ),
+        format!(
+            "Platform: {:?} {} ({})",
+            env.platform, env.os_version, env.architecture
+        ),
+        format!(
+            "Findings: {} confirmed, {} passed, {} indeterminate, {} skipped phases",
+            sum.confirmed, sum.rejected, sum.indeterminate, sum.skipped_phases
+        ),
+        String::new(),
+    ];
+    if sum.confirmed == 0 {
+        lines.push(
+            "Start here: no blocking problem found. Keep this report as a healthy baseline.".into(),
+        );
+        lines.push(String::new());
+    }
+    for phase in &bundle.run.phases {
+        lines.push(format!("Phase: {}", phase.label_key));
+        for res in &phase.results {
+            lines.push(format!("[{:?}] {}", res.status, res.title_key));
+            for ev in &res.evidence {
+                for l in wrap_line(&format!("  {}: {}", ev.label, ev.value), 95) {
+                    lines.push(l);
+                }
+            }
+            if let Some(reason) = &res.indeterminate_reason {
+                for l in wrap_line(&format!("  Note: {reason}"), 95) {
+                    lines.push(l);
+                }
+            }
+        }
+        lines.push(String::new());
+    }
+    lines.push("Anonymization applied as selected in Sondakit before export.".into());
+
+    // Paginate at 46 lines per page.
+    let pages: Vec<&[String]> = lines.chunks(46).collect();
+    let page_count = pages.len().max(1);
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    // 1 catalog, 2 pages, 3 font, then per page: page obj + content obj.
+    let kids: Vec<String> = (0..page_count)
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    objects.push(
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            page_count
+        )
+        .into_bytes(),
+    );
+    objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    for (i, page_lines) in pages.iter().enumerate() {
+        let content_id = 5 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents {content_id} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
+        ).into_bytes());
+        let mut stream = String::from("BT /F1 10 Tf 42 800 Td 14 TL\n");
+        for line in page_lines.iter() {
+            stream.push_str(&format!("({}) Tj T*\n", pdf_escape(line)));
+        }
+        stream.push_str("ET");
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                stream.len(),
+                stream
+            )
+            .into_bytes(),
+        );
+    }
+    if pages.is_empty() {
+        objects.push(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_vec());
+        objects.push(b"<< /Length 0 >>\nstream\n\nendstream".to_vec());
+    }
+
+    let mut out: Vec<u8> = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (idx, obj) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        out.extend_from_slice(obj);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_pos = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for off in &offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
 /// Parses an imported technician JSON report and strictly strips all executable repair descriptors
 /// so imported runs can NEVER trigger system repairs on the technician's device.
 pub fn parse_imported_report(json_str: &str) -> Result<ReportBundle, String> {
-    let mut bundle: ReportBundle = serde_json::from_str(json_str)
-        .map_err(|e| format!("Invalid Sondakit report JSON: {e}"))?;
+    let mut bundle: ReportBundle =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid Sondakit report JSON: {e}"))?;
     if bundle.schema_version != REPORT_SCHEMA_VERSION {
         return Err(format!(
             "Unsupported report schema version '{}' (expected '{REPORT_SCHEMA_VERSION}').",
@@ -307,10 +463,7 @@ pub fn render_html_report(bundle: &ReportBundle) -> String {
             phase.state
         ));
         if let Some(ref reason) = phase.skip_reason {
-            phases_html.push_str(&format!(
-                "<p class=\"skip\">{}</p>",
-                html_escape(reason)
-            ));
+            phases_html.push_str(&format!("<p class=\"skip\">{}</p>", html_escape(reason)));
         }
         for res in &phase.results {
             let cls = match res.status {
@@ -531,5 +684,20 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn pdf_report_is_valid_pdf_with_findings() {
+        let bundle = build_report_export(
+            &sample_run_with_pii_and_repair(),
+            &AnonymizeOptions::default(),
+            "0.1.0",
+        )
+        .bundle;
+        let pdf = render_pdf_report(&bundle);
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("Sondakit diagnostic report"));
+        assert!(text.contains("%%EOF"));
+        assert!(!text.contains("david"));
     }
 }

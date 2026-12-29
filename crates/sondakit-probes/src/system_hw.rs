@@ -16,6 +16,7 @@ pub struct SmartNvmeDriveInput {
     pub nvme_available_spare_pct: Option<u8>,
     pub nvme_percentage_used: Option<u8>,
     pub nvme_media_errors: u64,
+    pub temperature_c: Option<f64>,
     pub telemetry_available: bool,
 }
 
@@ -30,7 +31,9 @@ pub enum StorageHealthVerdict {
 
 /// Evaluates SMART Backblaze 5 + SMART 199 (cable) + NVMe health log.
 /// NEVER recommends fsck/chkdsk /r on failing drives; explicitly notes ~23% silent failure caveat.
-pub fn evaluate_smart_nvme(input: &SmartNvmeDriveInput) -> (DiagnosisStatus, StorageHealthVerdict, String) {
+pub fn evaluate_smart_nvme(
+    input: &SmartNvmeDriveInput,
+) -> (DiagnosisStatus, StorageHealthVerdict, String) {
     if !input.telemetry_available {
         return (
             DiagnosisStatus::Indeterminate,
@@ -51,7 +54,10 @@ pub fn evaluate_smart_nvme(input: &SmartNvmeDriveInput) -> (DiagnosisStatus, Sto
 
     let nvme_critical = input.nvme_critical_warning != 0
         || input.nvme_media_errors > 0
-        || input.nvme_available_spare_pct.map(|s| s < 10).unwrap_or(false)
+        || input
+            .nvme_available_spare_pct
+            .map(|s| s < 10)
+            .unwrap_or(false)
         || input.nvme_percentage_used.map(|u| u >= 95).unwrap_or(false);
 
     if backblaze_sum > 0 || nvme_critical {
@@ -76,6 +82,19 @@ pub fn evaluate_smart_nvme(input: &SmartNvmeDriveInput) -> (DiagnosisStatus, Sto
         );
     }
 
+    if let Some(temp) = input.temperature_c {
+        if temp >= 70.0 {
+            return (
+                DiagnosisStatus::Confirmed,
+                StorageHealthVerdict::HardwareFailureRiskNoFsck,
+                format!(
+                    "Drive '{}' is hot ({temp:.0} °C). Improve airflow/cooling; sustained heat shortens SSD life and throttles speed.",
+                    input.model
+                ),
+            );
+        }
+    }
+
     (
         DiagnosisStatus::Rejected,
         StorageHealthVerdict::Healthy,
@@ -91,8 +110,8 @@ pub fn evaluate_smart_nvme(input: &SmartNvmeDriveInput) -> (DiagnosisStatus, Sto
 #[serde(rename_all = "camelCase")]
 pub struct ThermalEventSample {
     pub uptime_at_event_secs: u64,
-    pub ac_online: bool,            // From Kernel-Power Event 105 correlation
-    pub cap_duration_secs: u64,     // From Event 37 CapDurationInSeconds
+    pub ac_online: bool,        // From Kernel-Power Event 105 correlation
+    pub cap_duration_secs: u64, // From Event 37 CapDurationInSeconds
 }
 
 /// Strictly implements the 3-stage thermal filter:
@@ -249,6 +268,28 @@ pub struct WindowsSystemHwSnapshot {
     pub problem_devices_preview: Vec<String>,
     pub battery_present: bool,
     pub battery_percent: Option<u8>,
+    #[serde(default)]
+    pub battery_charging: Option<bool>,
+    #[serde(default)]
+    pub battery_minutes_remaining: Option<u32>,
+    #[serde(default)]
+    pub battery_wear_percent: Option<f64>,
+    #[serde(default)]
+    pub startup_items_detailed: Vec<StartupItem>,
+    #[serde(default)]
+    pub defender_realtime_enabled: Option<bool>,
+    #[serde(default)]
+    pub bitlocker_system_drive: Option<bool>,
+    #[serde(default)]
+    pub backup_configured: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupItem {
+    pub name: String,
+    pub source: String,
+    pub impact: String,
 }
 
 pub fn evaluate_bsod_restarts(snap: &WindowsSystemHwSnapshot) -> (DiagnosisStatus, String) {
@@ -268,6 +309,27 @@ pub fn evaluate_bsod_restarts(snap: &WindowsSystemHwSnapshot) -> (DiagnosisStatu
 }
 
 pub fn evaluate_slow_boot(snap: &WindowsSystemHwSnapshot) -> (DiagnosisStatus, String) {
+    let high_impact = snap
+        .startup_items_detailed
+        .iter()
+        .filter(|i| i.impact == "high")
+        .count();
+    if high_impact >= 4 {
+        let names: Vec<&str> = snap
+            .startup_items_detailed
+            .iter()
+            .filter(|i| i.impact == "high")
+            .take(5)
+            .map(|i| i.name.as_str())
+            .collect();
+        return (
+            DiagnosisStatus::Confirmed,
+            format!(
+                "{high_impact} high-impact startup apps ({}) delay sign-in. Start here: disable the ones you do not need at boot in Task Manager > Startup.",
+                names.join(", ")
+            ),
+        );
+    }
     if snap.startup_items_count >= 12 {
         return (
             DiagnosisStatus::Confirmed,
@@ -279,20 +341,36 @@ pub fn evaluate_slow_boot(snap: &WindowsSystemHwSnapshot) -> (DiagnosisStatus, S
     }
     (
         DiagnosisStatus::Rejected,
-        format!("Startup app count is reasonable ({} Run entries).", snap.startup_items_count),
+        format!(
+            "Startup app count is reasonable ({} Run entries).",
+            snap.startup_items_count
+        ),
     )
 }
 
 pub fn evaluate_security_posture(snap: &WindowsSystemHwSnapshot) -> (DiagnosisStatus, String) {
     let mut issues = Vec::new();
-    if !snap.firewall_domain_enabled || !snap.firewall_private_enabled || !snap.firewall_public_enabled {
+    if !snap.firewall_domain_enabled
+        || !snap.firewall_private_enabled
+        || !snap.firewall_public_enabled
+    {
         issues.push(format!(
             "Windows Firewall profile disabled (Domain={}, Private={}, Public={})",
-            snap.firewall_domain_enabled, snap.firewall_private_enabled, snap.firewall_public_enabled
+            snap.firewall_domain_enabled,
+            snap.firewall_private_enabled,
+            snap.firewall_public_enabled
         ));
     }
     if !snap.defender_service_enabled {
-        issues.push("Windows Defender service appears disabled (verify 3rd-party AV is active)".into());
+        issues.push(
+            "Windows Defender service appears disabled (verify 3rd-party AV is active)".into(),
+        );
+    }
+    if snap.defender_realtime_enabled == Some(false) {
+        issues.push("Defender real-time protection is turned off".into());
+    }
+    if snap.bitlocker_system_drive == Some(false) {
+        issues.push("BitLocker/device encryption is off for the system drive".into());
     }
     if snap.secure_boot_enabled == Some(false) {
         issues.push("UEFI Secure Boot is disabled".into());
@@ -300,12 +378,15 @@ pub fn evaluate_security_posture(snap: &WindowsSystemHwSnapshot) -> (DiagnosisSt
     if !issues.is_empty() {
         return (
             DiagnosisStatus::Confirmed,
-            format!("Security posture notice (read-only): {}.", issues.join("; ")),
+            format!(
+                "Security posture notice (read-only): {}.",
+                issues.join("; ")
+            ),
         );
     }
     (
         DiagnosisStatus::Rejected,
-        "Firewall profiles, Defender service, and Secure Boot status look healthy (read-only check).".into(),
+        "Firewall profiles, Defender real-time protection, disk encryption and Secure Boot look healthy (read-only check).".into(),
     )
 }
 
@@ -339,7 +420,8 @@ pub fn evaluate_audio_bluetooth(snap: &WindowsSystemHwSnapshot) -> (DiagnosisSta
     if !snap.audio_service_enabled {
         return (
             DiagnosisStatus::Confirmed,
-            "Windows Audio service (Audiosrv) is disabled; no sound playback or capture can work.".into(),
+            "Windows Audio service (Audiosrv) is disabled; no sound playback or capture can work."
+                .into(),
         );
     }
     (
@@ -393,17 +475,37 @@ mod tests {
     #[test]
     fn thermal_3_stage_filter_rejects_boot_battery_and_oem_cap_false_positives() {
         let false_alarms = vec![
-            ThermalEventSample { uptime_at_event_secs: 45, ac_online: true, cap_duration_secs: 30 },   // boot
-            ThermalEventSample { uptime_at_event_secs: 900, ac_online: false, cap_duration_secs: 60 }, // battery
-            ThermalEventSample { uptime_at_event_secs: 1800, ac_online: true, cap_duration_secs: 7200 }, // OEM cap >= 3600s
+            ThermalEventSample {
+                uptime_at_event_secs: 45,
+                ac_online: true,
+                cap_duration_secs: 30,
+            }, // boot
+            ThermalEventSample {
+                uptime_at_event_secs: 900,
+                ac_online: false,
+                cap_duration_secs: 60,
+            }, // battery
+            ThermalEventSample {
+                uptime_at_event_secs: 1800,
+                ac_online: true,
+                cap_duration_secs: 7200,
+            }, // OEM cap >= 3600s
         ];
         let (st, genuine, _) = evaluate_thermal_3_stage(&false_alarms);
         assert_eq!(st, DiagnosisStatus::Rejected);
         assert_eq!(genuine, 0);
 
         let real_overheat = vec![
-            ThermalEventSample { uptime_at_event_secs: 1200, ac_online: true, cap_duration_secs: 90 },
-            ThermalEventSample { uptime_at_event_secs: 1500, ac_online: true, cap_duration_secs: 140 },
+            ThermalEventSample {
+                uptime_at_event_secs: 1200,
+                ac_online: true,
+                cap_duration_secs: 90,
+            },
+            ThermalEventSample {
+                uptime_at_event_secs: 1500,
+                ac_online: true,
+                cap_duration_secs: 140,
+            },
         ];
         let (st, genuine, _) = evaluate_thermal_3_stage(&real_overheat);
         assert_eq!(st, DiagnosisStatus::Confirmed);

@@ -4,8 +4,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use sondakit_core::SystemEventEntry;
+use sondakit_probes::extra::startup_impact;
 use sondakit_probes::system_hw::{
-    DiskAndUpdateInput, FastStartupInput, SmartNvmeDriveInput, ThermalEventSample,
+    DiskAndUpdateInput, FastStartupInput, SmartNvmeDriveInput, StartupItem, ThermalEventSample,
     WindowsSystemHwSnapshot,
 };
 use windows::core::PCWSTR;
@@ -25,8 +26,13 @@ fn to_wide(s: &str) -> Vec<u16> {
 fn read_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(to_wide(subkey).as_ptr()), 0, KEY_READ, &mut hkey)
-            != ERROR_SUCCESS
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(to_wide(subkey).as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
         {
             return None;
         }
@@ -56,8 +62,13 @@ fn read_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
 fn read_qword(root: HKEY, subkey: &str, value_name: &str) -> Option<u64> {
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(to_wide(subkey).as_ptr()), 0, KEY_READ, &mut hkey)
-            != ERROR_SUCCESS
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(to_wide(subkey).as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
         {
             return None;
         }
@@ -87,8 +98,13 @@ fn read_qword(root: HKEY, subkey: &str, value_name: &str) -> Option<u64> {
 fn read_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(to_wide(subkey).as_ptr()), 0, KEY_READ, &mut hkey)
-            != ERROR_SUCCESS
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(to_wide(subkey).as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
         {
             return None;
         }
@@ -137,8 +153,13 @@ fn enum_value_names(root: HKEY, subkey: &str) -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(to_wide(subkey).as_ptr()), 0, KEY_READ, &mut hkey)
-            != ERROR_SUCCESS
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(to_wide(subkey).as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
         {
             return out;
         }
@@ -171,8 +192,13 @@ fn enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(to_wide(subkey).as_ptr()), 0, KEY_READ, &mut hkey)
-            != ERROR_SUCCESS
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(to_wide(subkey).as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
         {
             return out;
         }
@@ -243,7 +269,9 @@ fn read_consent_store(device: &str) -> (Option<bool>, Vec<String>) {
     );
     let global_val = read_sz(HKEY_CURRENT_USER, &base, "Value")
         .or_else(|| read_sz(HKEY_LOCAL_MACHINE, &base, "Value"));
-    let allowed = global_val.as_deref().map(|v| !v.eq_ignore_ascii_case("Deny"));
+    let allowed = global_val
+        .as_deref()
+        .map(|v| !v.eq_ignore_ascii_case("Deny"));
 
     let mut active_apps = Vec::new();
     for app in enum_subkeys(HKEY_CURRENT_USER, &base) {
@@ -288,7 +316,7 @@ pub fn collect_windows_system_hw(recent_events: &[SystemEventEntry]) -> WindowsS
     let mut thermal_events = Vec::new();
 
     let mut power_status = SYSTEM_POWER_STATUS::default();
-    let (ac_now, battery_present, battery_percent) = unsafe {
+    let (ac_now, battery_present, battery_percent, battery_charging, battery_minutes_remaining) = unsafe {
         if GetSystemPowerStatus(&mut power_status).is_ok() {
             let ac = power_status.ACLineStatus == 1;
             let has_bat = (power_status.BatteryFlag & 128) == 0 && power_status.BatteryFlag != 255;
@@ -297,9 +325,20 @@ pub fn collect_windows_system_hw(recent_events: &[SystemEventEntry]) -> WindowsS
             } else {
                 None
             };
-            (ac, has_bat, pct)
+            let charging =
+                if power_status.BatteryFlag == 255 || (power_status.BatteryFlag & 128) != 0 {
+                    None
+                } else {
+                    Some((power_status.BatteryFlag & 8) != 0)
+                };
+            let minutes = if power_status.BatteryLifeTime == u32::MAX {
+                None
+            } else {
+                Some(power_status.BatteryLifeTime / 60)
+            };
+            (ac, has_bat, pct, charging, minutes)
         } else {
-            (true, false, None)
+            (true, false, None, None, None)
         }
     };
 
@@ -425,9 +464,15 @@ pub fn collect_windows_system_hw(recent_events: &[SystemEventEntry]) -> WindowsS
     let mut problem_devices_preview = Vec::new();
     for bus in ["PCI", "USB"] {
         let bus_path = format!(r"SYSTEM\CurrentControlSet\Enum\{bus}");
-        for dev in enum_subkeys(HKEY_LOCAL_MACHINE, &bus_path).into_iter().take(40) {
+        for dev in enum_subkeys(HKEY_LOCAL_MACHINE, &bus_path)
+            .into_iter()
+            .take(40)
+        {
             let dev_path = format!(r"{bus_path}\{dev}");
-            for inst in enum_subkeys(HKEY_LOCAL_MACHINE, &dev_path).into_iter().take(4) {
+            for inst in enum_subkeys(HKEY_LOCAL_MACHINE, &dev_path)
+                .into_iter()
+                .take(4)
+            {
                 let inst_path = format!(r"{dev_path}\{inst}");
                 if let Some(flags) = read_dword(HKEY_LOCAL_MACHINE, &inst_path, "ConfigFlags") {
                     if (flags & 0x0000_0020) != 0 || (flags & 0x0000_0040) != 0 {
@@ -440,6 +485,72 @@ pub fn collect_windows_system_hw(recent_events: &[SystemEventEntry]) -> WindowsS
         }
     }
     let problem_devices_count = problem_devices_preview.len();
+
+    // Detailed startup entries with source + impact, incl. Startup folder.
+    let mut startup_items_detailed: Vec<StartupItem> = Vec::new();
+    for (root, label) in [
+        (HKEY_CURRENT_USER, "Run (current user)"),
+        (HKEY_LOCAL_MACHINE, "Run (all users)"),
+    ] {
+        for name in enum_value_names(root, r"Software\Microsoft\Windows\CurrentVersion\Run") {
+            startup_items_detailed.push(StartupItem {
+                impact: startup_impact(&name).to_string(),
+                name,
+                source: label.to_string(),
+            });
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let startup_dir =
+            Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+        if let Ok(entries) = fs::read_dir(&startup_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.eq_ignore_ascii_case("desktop.ini") {
+                    startup_items_detailed.push(StartupItem {
+                        impact: startup_impact(&name).to_string(),
+                        name,
+                        source: "Startup folder".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let defender_realtime_enabled = read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection",
+        "DisableRealtimeMonitoring",
+    )
+    .map(|v| v == 0);
+    // Device encryption / BitLocker policy presence; honest None when unreadable.
+    let bitlocker_system_drive = read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\BitLocker",
+        "PreventDeviceEncryption",
+    )
+    .map(|v| v == 0)
+    .or_else(|| {
+        read_sz(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceEncryption",
+            "Status",
+        )
+        .map(|v| v.eq_ignore_ascii_case("on") || v == "1")
+    });
+    // File History is the built-in backup signal readable without admin.
+    let backup_configured = read_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\FileHistory",
+        "ProtectionState",
+    )
+    .map(|v| v != 0)
+    .or_else(|| {
+        let fh_dir = std::env::var("LOCALAPPDATA")
+            .map(|d| Path::new(&d).join(r"Microsoft\Windows\FileHistory\Configuration\Config.xml"))
+            .ok();
+        fh_dir.map(|p| p.exists())
+    });
 
     WindowsSystemHwSnapshot {
         fast_startup: FastStartupInput {
@@ -476,6 +587,13 @@ pub fn collect_windows_system_hw(recent_events: &[SystemEventEntry]) -> WindowsS
         problem_devices_preview,
         battery_present,
         battery_percent,
+        battery_charging,
+        battery_minutes_remaining,
+        battery_wear_percent: None,
+        startup_items_detailed,
+        defender_realtime_enabled,
+        bitlocker_system_drive,
+        backup_configured,
     }
 }
 
